@@ -1,6 +1,6 @@
 Project 2 - Task Scheduler with Priority and Resource Constraints
 
-Contact Name : Satya thakur Student Id : UW61778 Email address : UW61778@UMBC.EDU
+Contact Name : Satya thakur Student 
 
 This project is divided into two parts which are: 
 1. user_space implementation  -  A user-space implementation of a priority-based task scheduler with deadlock detection and resource management

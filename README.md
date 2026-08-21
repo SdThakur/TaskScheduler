@@ -1,70 +1,298 @@
-Project 2 - Task Scheduler with Priority and Resource Constraints
+# Task Scheduler with Priority and Resource Constraints
 
-Contact Name : Satya thakur Student 
+> A dual-layer C implementation of a priority-based task scheduler featuring deadlock detection, aging-based starvation prevention, and concurrent resource management — implemented at both the **Linux kernel** and **user-space** levels.
 
-This project is divided into two parts which are: 
-1. user_space implementation  -  A user-space implementation of a priority-based task scheduler with deadlock detection and resource management
-2. kernel_space implementation which implements a priority-based task scheduler in the Linux kernel space with resource management capabilities. The scheduler handles tasks with different priorities (HIGH, MEDIUM, LOW) and manages system resources to prevent deadlocks and ensure fair execution.
+---
 
+## Table of Contents
 
-User Space features
+- [Overview](#overview)
+- [Architecture](#architecture)
+- [Features](#features)
+- [Project Structure](#project-structure)
+- [Resources](#resources)
+- [Prerequisites](#prerequisites)
+- [Building](#building)
+- [Running](#running)
+- [Testing](#testing)
+- [System Calls (Kernel Module)](#system-calls-kernel-module)
+- [Known Limitations](#known-limitations)
+- [License](#license)
 
-- **Priority Queues**: High/Medium/Low priority task queues
-- **Deadlock Detection**: Automatic detection and resolution
-- **Resource Management**: Track resource allocation
-- **Aging Mechanism**: Prevent task starvation
-- **Thread-safe**: Proper synchronization with mutexes
-- **Producer-Consumer**: Fizing of producer consumer problem by using deadlock detection
+---
 
-  ## Prerequisites
-  - Linux environment
-  - GCC compiler
-  - POSIX threads library
-  - GNU Make
- 
-   How it works:
-  1. Go to user_space directory
-  2. Compile : make
-  3. And then run scheduler : ./scheduler
+## Overview
 
-Kernel Space fetures 
+This project implements a **task scheduler** that manages tasks with three priority levels (HIGH, MEDIUM, LOW) and three shared resource types (A, B, C). The scheduler is implemented twice — once as a user-space POSIX application, and once as a Linux kernel module — both sharing the same core design.
 
-  - Priority-based scheduling- with three priority levels
-  - Resource management- with deadlock detection
-  - Task aging- to prevent starvation
-  - Concurrent task handling- with proper synchronization
-  - System call interface- for user-space interaction
-  - Comprehensive testing framework
+| Implementation | Layer | Mechanism |
+|---|---|---|
+| **User Space** | POSIX process | `pthreads`, `semaphores`, `mutexes` |
+| **Kernel Space** | Linux kernel module | `kthreads`, `spinlocks`, `system calls` |
 
-  **System Calls**: 
-  The module provides these system calls:
-    add_task - Add a new task to the scheduler
-      Parameters: priority, duration, resources array, resource count
-      Returns: task ID or error
-  
-  schedule_tasks - Start the scheduler
-    Returns: 0 on success or error code
-    
-  acquire_resources - Request resources for a task
-    Parameters: resources array, resource count
-    Returns: 0 on success or error code
-  
-  release_resources - Release held resources
-    Parameters: resources array, resource count
-    Returns: 0 on success or error code
+Tasks are enqueued into priority queues, dispatched in order while acquiring resources atomically, and placed in a waiting queue when resources are unavailable. A deadlock detector periodically resolves circular waits by aborting the lowest-priority blocked task.
 
-  **Build Steps**
-    Go into new Linux version
-    Compile kernel module : make
-    Either compile the test program by using provided Makefile or by using "gcc -o kernel_test kernel_tests.c"
-    Run tests : ./kernel_test
+---
 
-**Testing **
-It verifies: System call interface, Invalid input handling, Concurrent access, Deadlock detection, Resource exhaustion, Priority execution order
+## Architecture
 
-To run all the above tests use : ./kernel_tests
+```
+┌─────────────────────────────────────────────────────────┐
+│                    Task Scheduler                        │
+│                                                         │
+│  ┌──────────┐   ┌────────────┐   ┌───────────┐         │
+│  │  HIGH Q  │   │  MEDIUM Q  │   │   LOW Q   │         │
+│  └────┬─────┘   └─────┬──────┘   └─────┬─────┘         │
+│       └───────────────▼────────────────┘                │
+│                  ┌────────────┐                         │
+│                  │  Scheduler │◄── Aging Check          │
+│                  └─────┬──────┘                         │
+│          ┌─────────────▼─────────────┐                  │
+│          │     Resource Manager      │                  │
+│          │  [A: 2] [B: 3] [C: 1]    │                  │
+│          └─────────────┬─────────────┘                  │
+│          ┌─────────────▼─────────────┐                  │
+│          │      Waiting Queue        │◄── Deadlock Det. │
+│          └───────────────────────────┘                  │
+└─────────────────────────────────────────────────────────┘
+```
 
-License
-  GNU General Public License v2.0
+---
 
-  
+## Features
+
+### Both Implementations
+
+| Feature | Description |
+|---|---|
+| **Priority Queues** | Three queues: HIGH → MEDIUM → LOW. Tasks always dispatched in strict priority order. |
+| **Resource Management** | Three resource types with configurable instance counts. Acquisition is all-or-nothing. |
+| **Deadlock Detection** | Detects when all waiting tasks are mutually blocked; resolves by aborting the head task. |
+| **Aging / Anti-Starvation** | Tasks waiting beyond a threshold are boosted one priority level (LOW→MEDIUM, MEDIUM→HIGH). |
+| **Thread / Kernel Safety** | All shared state is protected — mutexes in user space, spinlocks in kernel space. |
+
+### User Space Only
+
+| Feature | Description |
+|---|---|
+| **Producer-Consumer Model** | One producer generates random tasks; three consumer threads compete to execute them. |
+| **Waiting Queue Monitor** | Dedicated thread retries blocked tasks and runs aging/deadlock checks every 2 seconds. |
+| **Graceful Shutdown** | 30-second timeout triggers a clean `force_shutdown` across all threads. |
+
+### Kernel Space Only
+
+| Feature | Description |
+|---|---|
+| **System Call Interface** | 4 custom syscalls exposed to user space. |
+| **Kernel Thread** | A dedicated `kthread` runs the scheduler loop without blocking the kernel. |
+| **`copy_from_user` Safety** | All user-space pointer arguments are safely copied into kernel memory. |
+
+---
+
+## Project Structure
+
+```
+.
+├── user_space/
+│   ├── main.c          # Producer, consumers, waiting-queue monitor, main()
+│   ├── queue.c         # Queue ops, resource manager, deadlock detection, aging
+│   ├── queue.h         # Structs: task_t, queue_t, resource_manager_t
+│   └── Makefile        # Builds ./scheduler
+│
+├── kernel_space/
+│   ├── kqueue.c        # Kernel scheduler, resource manager, syscall handlers
+│   ├── kqueue.h        # Structs: kernel_task_t, kernel_scheduler_t, resource_manager
+│   └── Makefile        # Builds kernel module (kqueue.ko)
+│
+├── tests/
+│   ├── user_tests.c    # Queue operations, thread-safety tests
+│   ├── kernel_tests.c  # Syscall interface, invalid input, concurrency,
+│   │                   # deadlock, resource exhaustion, priority ordering
+│   └── Makefile        # Builds user_test and kernel_test binaries
+│
+└── README.md
+```
+
+---
+
+## Resources
+
+The scheduler manages three resource types with fixed instance counts:
+
+| Resource | ID | Instances | Contention |
+|---|---|---|---|
+| **Resource A** | `0` | 2 | Medium |
+| **Resource B** | `1` | 3 | Low |
+| **Resource C** | `2` | 1 | High (single instance) |
+
+Tasks request 1–2 resources simultaneously. If any requested resource is unavailable, the task is moved to the waiting queue.
+
+---
+
+## Prerequisites
+
+- **Linux** operating system (x86-64)
+- **GCC** compiler
+- **POSIX Threads** library (`libpthread`, included with GCC on Linux)
+- **GNU Make**
+- **Linux kernel headers** (kernel module only):
+  ```bash
+  sudo apt install linux-headers-$(uname -r)   # Debian/Ubuntu
+  sudo dnf install kernel-devel                # Fedora/RHEL
+  ```
+
+---
+
+## Building
+
+### User Space
+
+```bash
+cd user_space
+make
+# Produces: ./scheduler
+```
+
+### Kernel Space
+
+> ⚠️ Requires Linux with matching kernel headers installed.
+
+```bash
+cd kernel_space
+make
+# Produces: kqueue.ko
+
+# Load the module
+sudo insmod kqueue.ko
+dmesg | tail    # Confirm: "Kernel task scheduler initialized"
+
+# Remove the module
+sudo rmmod kqueue
+```
+
+### Tests
+
+```bash
+cd tests
+make
+# Produces: ./user_test  and  ./kernel_test
+```
+
+---
+
+## Running
+
+```bash
+cd user_space
+./scheduler
+```
+
+The scheduler will:
+1. Start a producer generating up to 10 random tasks
+2. Dispatch tasks via 3 consumer threads in HIGH → MEDIUM → LOW order
+3. Move resource-blocked tasks to the waiting queue
+4. Run deadlock detection and aging checks every 2 seconds
+5. Exit cleanly once all tasks complete (or after 30-second timeout)
+
+**Example output:**
+```
+[Producer]: Produced Task 1 (Priority: 0, Resources: 2)
+[Consumer]: Processing Task 1 (Priority: 0, Duration: 2)
+[Consumer]: Completed Task 1
+Task 3 priority boosted to 1 due to aging
+Deadlock detected! Resolving...
+Aborting Task 5 to resolve deadlock
+All tasks completed. System exiting normally.
+```
+
+---
+
+## Testing
+
+### User-Space Tests
+
+```bash
+cd tests
+./user_test
+```
+
+Covers:
+- Basic enqueue / dequeue correctness
+- FIFO ordering within a single queue
+- Thread-safety under concurrent producer/consumer load
+
+### Kernel-Space Tests
+
+> ⚠️ Load the kernel module first: `sudo insmod kernel_space/kqueue.ko`  
+> Syscall numbers `449–452` must be registered in your kernel's syscall table.
+
+```bash
+cd tests
+./kernel_test
+```
+
+| Test | What It Verifies |
+|---|---|
+| `test_system_calls` | All 4 syscalls return correct values under valid input |
+| `test_invalid_inputs` | Invalid priority/duration/resource count/ID rejected with `EINVAL` |
+| `test_concurrent_access` | Fork-based concurrent task submission from parent and child |
+| `test_deadlock_scenario` | Scheduler detects and resolves a circular resource-wait scenario |
+| `test_resource_exhaustion` | Third acquire of a 2-instance resource correctly returns `EAGAIN` |
+| `test_priority_execution` | Tasks added out-of-order execute in HIGH → MEDIUM → LOW sequence |
+
+---
+
+## System Calls (Kernel Module)
+
+### `add_task(priority, duration, resources[], resource_count)`
+
+Adds a new task to the appropriate priority queue.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `priority` | `int` | `0`=HIGH, `1`=MEDIUM, `2`=LOW |
+| `duration` | `int` | Execution time in milliseconds (must be > 0) |
+| `resources` | `const int*` | Array of resource IDs (`0`, `1`, or `2`) |
+| `resource_count` | `int` | Number of resources requested (1–3) |
+
+**Returns:** Task ID on success · `-EINVAL` for invalid args · `-ENOMEM` on allocation failure
+
+---
+
+### `schedule_tasks()`
+
+Starts the scheduler kthread if not already running.
+
+**Returns:** `0` on success · negative error code on failure
+
+---
+
+### `acquire_resources(resources[], resource_count)`
+
+Atomically acquires all requested resources for the calling process.
+
+**Returns:** `0` on success · `-EAGAIN` if resources unavailable · `-EINVAL` for invalid input
+
+---
+
+### `release_resources(resources[], resource_count)`
+
+Releases previously acquired resources back to the pool.
+
+**Returns:** `0` always (no-op if resources were not held by caller)
+
+---
+
+## Known Limitations
+
+- **Syscall numbers are hardcoded** (`449–452`) in `kernel_tests.c`. They must be registered in the kernel's syscall table and will not work on an unmodified stock kernel without patching.
+- **User-space aging** updates the `priority` field in-place but does not physically move tasks between queues. The boosted priority takes effect on the next scheduling cycle.
+- **Resource counts are fixed** at startup and cannot be changed at runtime.
+- The **deadlock detector** uses a heuristic (all waiting tasks blocked) rather than a full cycle-detection graph. False positives are possible under heavy load.
+
+---
+
+## License
+
+This project is licensed under the **GNU General Public License v2.0**.  
+See <https://www.gnu.org/licenses/old-licenses/gpl-2.0.en.html> for full terms.

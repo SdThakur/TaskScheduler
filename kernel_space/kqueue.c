@@ -12,13 +12,14 @@
 static kernel_scheduler_t scheduler;
 static kernel_resource_manager_t resource_mgr;
 
-/* Aging check */
+/* Aging check — caller must hold scheduler.lock */
 static void check_aging(struct list_head *queue)
 {
     kernel_task_t *task, *tmp;
     ktime_t now = ktime_get();
     
-    mutex_lock(&scheduler.lock);
+    /* BUG 4 FIX: Do NOT lock here; the caller (scheduler_thread_func)
+     * already holds scheduler.lock. Locking again would deadlock. */
     list_for_each_entry_safe(task, tmp, queue, list) {
         if (ktime_ms_delta(now, task->enqueue_time) > scheduler.aging_threshold_ms) {
             if (task->priority > PRIORITY_HIGH) {
@@ -32,7 +33,6 @@ static void check_aging(struct list_head *queue)
             }
         }
     }
-    mutex_unlock(&scheduler.lock);
 }
 
 static void init_resource_manager(void)
@@ -86,18 +86,23 @@ static void execute_task(kernel_task_t *task)
     
     msleep(task->duration);
     
-    release_resources(task->resources, task->resource_count);
+    /* BUG 2 FIX: Pass task->id as required third argument */
+    release_resources(task->resources, task->resource_count, task->id);
     task->state = TASK_COMPLETED;
     kfree(task->resources);
     kfree(task);
 }
 
-/* Try to acquire resources and run task */
+/* Try to acquire resources and run task.
+ * Caller must hold scheduler.lock; this function does NOT release it. */
 static int try_acquire_and_run(kernel_task_t *task)
 {
-    if (acquire_resources(task->resources, task->resource_count)) {
+    /* BUG 3 FIX: Pass task->id as required third argument.
+     * BUG 5 FIX: Do NOT unlock scheduler.lock here — the caller
+     * (scheduler_thread_func) owns the lock and will unlock it after
+     * the loop. Unlocking here caused a double-unlock. */
+    if (acquire_resources(task->resources, task->resource_count, task->id) == 0) {
         list_del(&task->list);
-        mutex_unlock(&scheduler.lock);
         execute_task(task);
         return 1;
     }
@@ -175,20 +180,11 @@ int kqueue_init_scheduler(void)
     scheduler.aging_threshold_ms = 5000;
     scheduler.stop_scheduler = false;
     
-    /* Initialize resource manager */
-    spin_lock_init(&resource_mgr.lock);
-    for (i = 0; i < NUM_RESOURCES; i++) {
-        init_waitqueue_head(&resource_mgr.waitq[i]);
-    }
-    
-    /* Set resource counts */
-    resource_mgr.max_counts[RESOURCE_A] = 2;
-    resource_mgr.max_counts[RESOURCE_B] = 3;
-    resource_mgr.max_counts[RESOURCE_C] = 1;
-    
-    for (i = 0; i < NUM_RESOURCES; i++) {
-        resource_mgr.counts[i] = resource_mgr.max_counts[i];
-    }
+    /* BUG 1 FIX: The previous code referenced resource_mgr.max_counts[]
+     * and resource_mgr.counts[] which do not exist on kernel_resource_manager_t.
+     * The correct fields are resource_mgr.info[i].max_count and .count.
+     * init_resource_manager() already handles this correctly — call it instead. */
+    init_resource_manager();
     
     /* Start scheduler thread */
     scheduler.scheduler_thread = kthread_run(scheduler_thread_func, NULL, "kscheduler");
@@ -432,9 +428,10 @@ SYSCALL_DEFINE2(acquire_resources, const int __user *, resources, int, resource_
     ret = acquire_resources(kresources, resource_count, current->pid);
     kfree(kresources);
     
-    if (ret < 0)
-        return ret;
-    return ret ? 0 : -EAGAIN;
+    /* BUG 6 FIX: acquire_resources() already returns 0 on success and
+     * -EAGAIN on failure. The original `ret ? 0 : -EAGAIN` inverted this.
+     * Simply return ret directly. */
+    return ret;
 }
 
 SYSCALL_DEFINE2(release_resources, const int __user *, resources, int, resource_count)

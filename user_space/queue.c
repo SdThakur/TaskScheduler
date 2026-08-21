@@ -109,9 +109,13 @@ void check_aging(queue_t *q) {
     while (current) {
         // If the task has been waiting for more than 5 seconds
         if (current_time - current->enqueue_time > 5) {
-            // Boost the priority of the task, but do not exceed the maximum priority (HIGH)
-            if (current->priority < HIGH) {
-                current->priority++;
+            // BUG 9 FIX: In this enum HIGH=0, MEDIUM=1, LOW=2.
+            // Numerically, HIGH is the *smallest* value, so to check
+            // "not already at highest priority" we need `> HIGH` (i.e., > 0).
+            // To boost toward HIGH we must *decrement* the priority value.
+            // The original `< HIGH` was always false; `++` moved away from HIGH.
+            if (current->priority > HIGH) {
+                current->priority--; // Boost toward HIGH (lower numeric value)
                 printf("Task %d priority boosted to %d due to aging\n", 
                       current->id, current->priority);
             }

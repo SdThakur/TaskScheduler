@@ -12,14 +12,18 @@
 #define RESOURCE_B 1
 #define RESOURCE_C 2
 
-// Definitions matching kqueue.h
+/* BUG 8 FIX: Priority enum must match kqueue.h ordering where
+ * PRIORITY_HIGH=0 (most urgent) and PRIORITY_LOW=2 (least urgent).
+ * The original had this inverted (LOW=0, HIGH=2) which would have
+ * passed wrong numeric values to the kernel syscalls. */
 typedef enum {
-    LOW = 0,
-    MEDIUM = 1,
-    HIGH = 2
+    HIGH   = 0,  /* Matches PRIORITY_HIGH   in kqueue.h */
+    MEDIUM = 1,  /* Matches PRIORITY_MEDIUM in kqueue.h */
+    LOW    = 2   /* Matches PRIORITY_LOW    in kqueue.h */
 } priority_t;
 
-#define NUM_RESOURCES 3
+/* BUG 7 FIX: Removed duplicate #define NUM_RESOURCES 3 that was on line 22.
+ * Kept the one at the top of the file (line 10). */
 #define EINVAL 22
 #define ENOMEM 12
 #define EFAULT 14

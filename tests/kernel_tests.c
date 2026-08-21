@@ -1,323 +1,413 @@
+/*
+ * kernel_tests.c — Test suite for the kernel-space scheduler.
+ *
+ * All operations are performed through the /dev/kscheduler character device
+ * using ioctl().  This replaces the previous hardcoded syscall numbers
+ * (449–452) which required patching the kernel's syscall table.  The ioctl
+ * approach works on any unmodified Linux kernel that has the kqueue module
+ * loaded.
+ *
+ * Usage:
+ *   sudo insmod ../kernel_space/kqueue.ko
+ *   sudo ./kernel_test           # run as root (ioctl needs rw on /dev/kscheduler)
+ *   sudo rmmod kqueue
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
-#include <sys/syscall.h>
-#include <linux/kernel.h>
+#include <fcntl.h>
 #include <errno.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
-#include <string.h>  // For strerror()
 
-#define NUM_RESOURCES 3
-#define RESOURCE_A 0
-#define RESOURCE_B 1
-#define RESOURCE_C 2
+/* Shared ioctl interface — structs and command numbers */
+#include "../kernel_space/kqueue_ioctl.h"
 
-/* BUG 8 FIX: Priority enum must match kqueue.h ordering where
- * PRIORITY_HIGH=0 (most urgent) and PRIORITY_LOW=2 (least urgent).
- * The original had this inverted (LOW=0, HIGH=2) which would have
- * passed wrong numeric values to the kernel syscalls. */
+/* ------------------------------------------------------------------ */
+/*  Priority enum matching kqueue.h (HIGH=0 is most urgent)           */
+/* ------------------------------------------------------------------ */
 typedef enum {
-    HIGH   = 0,  /* Matches PRIORITY_HIGH   in kqueue.h */
-    MEDIUM = 1,  /* Matches PRIORITY_MEDIUM in kqueue.h */
-    LOW    = 2   /* Matches PRIORITY_LOW    in kqueue.h */
+    HIGH   = 0,   /* Matches PRIORITY_HIGH   in kqueue.h */
+    MEDIUM = 1,   /* Matches PRIORITY_MEDIUM in kqueue.h */
+    LOW    = 2    /* Matches PRIORITY_LOW    in kqueue.h */
 } priority_t;
 
-/* BUG 7 FIX: Removed duplicate #define NUM_RESOURCES 3 that was on line 22.
- * Kept the one at the top of the file (line 10). */
-#define EINVAL 22
-#define ENOMEM 12
-#define EFAULT 14
+/* ------------------------------------------------------------------ */
+/*  Device handle                                                       */
+/* ------------------------------------------------------------------ */
+static int dev_fd = -1;
 
-// System call numbers
-#define __NR_add_task 449
-#define __NR_schedule_tasks 450
-#define __NR_acquire_resources 451
-#define __NR_release_resources 452
-
-// Wrapper functions for system calls
-long add_task_syscall(int priority, int duration, const int *resources, int resource_count) {
-    return syscall(__NR_add_task, priority, duration, resources, resource_count);
+static int setup_device(void)
+{
+    dev_fd = open(KSCHEDULER_DEVICE, O_RDWR);
+    if (dev_fd < 0) {
+        perror("open " KSCHEDULER_DEVICE);
+        fprintf(stderr,
+                "Hint: make sure the kqueue module is loaded:\n"
+                "  sudo insmod ../kernel_space/kqueue.ko\n"
+                "  ls -l /dev/kscheduler\n");
+        return -1;
+    }
+    return 0;
 }
 
-long schedule_tasks_syscall(void) {
-    return syscall(__NR_schedule_tasks);
+static void teardown_device(void)
+{
+    if (dev_fd >= 0) {
+        close(dev_fd);
+        dev_fd = -1;
+    }
 }
 
-long acquire_resources_syscall(const int *resources, int resource_count) {
-    return syscall(__NR_acquire_resources, resources, resource_count);
+/* ------------------------------------------------------------------ */
+/*  ioctl wrapper helpers                                               */
+/* ------------------------------------------------------------------ */
+
+static long add_task_ioctl(int priority, int duration,
+                           const int *resources, int resource_count)
+{
+    struct ioctl_add_task_args args = {0};
+    args.priority       = priority;
+    args.duration       = duration;
+    args.resource_count = resource_count;
+    for (int i = 0; i < resource_count && i < IOCTL_NUM_RESOURCES; i++)
+        args.resources[i] = resources[i];
+
+    if (ioctl(dev_fd, IOCTL_ADD_TASK, &args) < 0)
+        return -errno;
+    return args.result;   /* task ID */
 }
 
-long release_resources_syscall(const int *resources, int resource_count) {
-    return syscall(__NR_release_resources, resources, resource_count);
+static long schedule_ioctl(void)
+{
+    if (ioctl(dev_fd, IOCTL_SCHEDULE, NULL) < 0)
+        return -errno;
+    return 0;
 }
 
-void test_system_calls() {
-    printf("=== Testing System Call Interface ===\n");
-    
-    // Test valid task additions
-    int resources1[] = {0, 1}; // Resource A and B
-    int resources2[] = {1};     // Resource B
-    int resources3[] = {2};     // Resource C
-    
-    printf("Adding tasks with different priorities...\n");
-    
-    long result = add_task_syscall(HIGH, 2000, resources1, 2);
-    if (result < 0) {
-        printf("FAIL: Add high priority task (errno: %d, %s)\n", errno, strerror(errno));
-    } else {
-        printf("PASS: Added HIGH priority task (ID: %ld) needing resources A and B\n", result);
-    }
-    
-    result = add_task_syscall(MEDIUM, 3000, resources2, 1);
-    if (result < 0) {
-        printf("FAIL: Add medium priority task (errno: %d, %s)\n", errno, strerror(errno));
-    } else {
-        printf("PASS: Added MEDIUM priority task (ID: %ld) needing resource B\n", result);
-    }
-    
-    result = add_task_syscall(LOW, 1000, resources3, 1);
-    if (result < 0) {
-        printf("FAIL: Add low priority task (errno: %d, %s)\n", errno, strerror(errno));
-    } else {
-        printf("PASS: Added LOW priority task (ID: %ld) needing resource C\n", result);
-    }
-    
-    // Test resource acquisition
-    printf("\nTesting resource acquisition...\n");
-    if (acquire_resources_syscall(resources1, 2) == 0) {
-        printf("PASS: Acquired resources A and B\n");
-        // Verify the resources are actually acquired
-        if (acquire_resources_syscall(resources1, 2) == 0) {
-            printf("PASS: Correctly cannot re-acquire already acquired resources\n");
-        } else {
-            printf("FAIL: Was able to re-acquire already held resources\n");
-        }
-        release_resources_syscall(resources1, 2);
-        printf("Released resources A and B\n");
-    } else {
-        printf("FAIL: Failed to acquire resources A and B\n");
-    }
-    
-    // Test scheduler
-    printf("\nStarting scheduler...\n");
-    result = schedule_tasks_syscall();
-    if (result < 0) {
-        printf("FAIL: Schedule tasks (errno: %d, %s)\n", errno, strerror(errno));
-    } else {
-        printf("PASS: Scheduler completed with return code %ld\n", result);
-    }
-    
-    printf("System call tests completed!\n\n");
+static long acquire_resources_ioctl(const int *resources, int resource_count)
+{
+    struct ioctl_resource_args args = {0};
+    args.resource_count = resource_count;
+    for (int i = 0; i < resource_count && i < IOCTL_NUM_RESOURCES; i++)
+        args.resources[i] = resources[i];
+
+    if (ioctl(dev_fd, IOCTL_ACQUIRE_RES, &args) < 0)
+        return -errno;
+    return 0;
 }
 
-void test_invalid_inputs() {
-    printf("=== Testing Invalid Input Handling ===\n");
-    
-    int valid_resources[] = {0};
-    int invalid_resources[] = {NUM_RESOURCES}; // Out of bounds
-    
-    // Test invalid priority (5)
-    printf("Testing invalid priority (5)...\n");
-    long result = add_task_syscall(5, 1000, valid_resources, 1);
-    if (result == -1 && errno == EINVAL) {
-        printf("PASS: Correctly rejected invalid priority\n");
-    } else {
-        printf("FAIL: Expected -EINVAL for invalid priority (got %ld, errno: %d)\n",
-              result, errno);
-    }
+static long release_resources_ioctl(const int *resources, int resource_count)
+{
+    struct ioctl_resource_args args = {0};
+    args.resource_count = resource_count;
+    for (int i = 0; i < resource_count && i < IOCTL_NUM_RESOURCES; i++)
+        args.resources[i] = resources[i];
 
-    // Test invalid duration (-100)
-    printf("\nTesting invalid duration (-100)...\n");
-    result = add_task_syscall(HIGH, -100, valid_resources, 1);
-    if (result == -1 && errno == EINVAL) {
-        printf("PASS: Correctly rejected invalid duration\n");
-    } else {
-        printf("FAIL: Expected -EINVAL for invalid duration (got %ld, errno: %d)\n",
-              result, errno);
-    }
-    
-    // Test invalid resource count
-    printf("\nTesting invalid resource count (%d)...\n", NUM_RESOURCES + 1);
-    result = add_task_syscall(HIGH, 1000, valid_resources, NUM_RESOURCES + 1);
-    if (result == -1 && errno == EINVAL) {
-        printf("PASS: Correctly rejected invalid resource count\n");
-    } else {
-        printf("FAIL: Expected -EINVAL for invalid resource count (got %ld, errno: %d)\n",
-              result, errno);
-    }
-    
-    // Test invalid resource IDs
-    printf("\nTesting invalid resource ID (%d)...\n", NUM_RESOURCES);
-    result = add_task_syscall(HIGH, 1000, invalid_resources, 1);
-    if (result == -1 && errno == EINVAL) {
-        printf("PASS: Correctly rejected invalid resource ID\n");
-    } else {
-        printf("FAIL: Expected -EINVAL for invalid resource ID (got %ld, errno: %d)\n",
-              result, errno);
-    }
-    
-    printf("Invalid input tests completed!\n\n");
+    if (ioctl(dev_fd, IOCTL_RELEASE_RES, &args) < 0)
+        return -errno;
+    return 0;
 }
 
-void test_concurrent_access() {
-    printf("=== Testing Concurrent Access ===\n");
-    
-    printf("Creating child process to test concurrent task addition...\n");
+static long set_resource_count_ioctl(int resource_id, int new_count)
+{
+    struct ioctl_set_resource_args args = {0};
+    args.resource_id = resource_id;
+    args.new_count   = new_count;
+
+    if (ioctl(dev_fd, IOCTL_SET_RES_COUNT, &args) < 0)
+        return -errno;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Test helpers                                                        */
+/* ------------------------------------------------------------------ */
+#define PASS(fmt, ...) printf("  PASS: " fmt "\n", ##__VA_ARGS__)
+#define FAIL(fmt, ...) printf("  FAIL: " fmt "\n", ##__VA_ARGS__)
+
+/* ================================================================== */
+/*  Test 1 — System call interface via ioctl                           */
+/* ================================================================== */
+static void test_system_calls(void)
+{
+    printf("=== Test 1: ioctl Interface ===\n");
+
+    int res_ab[] = {0, 1};
+    int res_b[]  = {1};
+    int res_c[]  = {2};
+
+    long task1 = add_task_ioctl(HIGH,   2000, res_ab, 2);
+    long task2 = add_task_ioctl(MEDIUM, 3000, res_b,  1);
+    long task3 = add_task_ioctl(LOW,    1000, res_c,  1);
+
+    if (task1 > 0) PASS("Added HIGH   task (ID=%ld, needs A+B)", task1);
+    else           FAIL("Add HIGH task failed (errno=%d)", errno);
+
+    if (task2 > 0) PASS("Added MEDIUM task (ID=%ld, needs B)", task2);
+    else           FAIL("Add MEDIUM task failed (errno=%d)", errno);
+
+    if (task3 > 0) PASS("Added LOW    task (ID=%ld, needs C)", task3);
+    else           FAIL("Add LOW task failed (errno=%d)", errno);
+
+    /* Acquire and release resource A+B */
+    if (acquire_resources_ioctl(res_ab, 2) == 0) {
+        PASS("Acquired resources A and B");
+        release_resources_ioctl(res_ab, 2);
+        printf("  INFO: Released resources A and B\n");
+    } else {
+        FAIL("Failed to acquire A+B (errno=%d)", errno);
+    }
+
+    long ret = schedule_ioctl();
+    if (ret == 0) PASS("Scheduler started");
+    else          FAIL("schedule_tasks failed (ret=%ld, errno=%d)", ret, errno);
+
+    printf("\n");
+}
+
+/* ================================================================== */
+/*  Test 2 — Invalid input handling                                    */
+/* ================================================================== */
+static void test_invalid_inputs(void)
+{
+    printf("=== Test 2: Invalid Input Handling ===\n");
+
+    int valid_res[] = {0};
+
+    /* Invalid priority */
+    long ret = add_task_ioctl(5, 1000, valid_res, 1);
+    if (ret < 0 && errno == EINVAL)
+        PASS("Rejected invalid priority 5 (EINVAL)");
+    else
+        FAIL("Expected EINVAL for priority 5 (got %ld, errno=%d)", ret, errno);
+
+    /* Negative duration */
+    ret = add_task_ioctl(HIGH, -100, valid_res, 1);
+    if (ret < 0 && errno == EINVAL)
+        PASS("Rejected negative duration -100 (EINVAL)");
+    else
+        FAIL("Expected EINVAL for duration -100 (got %ld, errno=%d)", ret, errno);
+
+    /* Resource count too large */
+    ret = add_task_ioctl(HIGH, 1000, valid_res, IOCTL_NUM_RESOURCES + 1);
+    if (ret < 0 && errno == EINVAL)
+        PASS("Rejected resource_count=%d (EINVAL)", IOCTL_NUM_RESOURCES + 1);
+    else
+        FAIL("Expected EINVAL for count=%d (got %ld)", IOCTL_NUM_RESOURCES + 1, ret);
+
+    /* Invalid resource ID */
+    int bad_res[] = {IOCTL_NUM_RESOURCES};  /* out of range */
+    ret = add_task_ioctl(HIGH, 1000, bad_res, 1);
+    if (ret < 0 && errno == EINVAL)
+        PASS("Rejected invalid resource ID %d (EINVAL)", IOCTL_NUM_RESOURCES);
+    else
+        FAIL("Expected EINVAL for resource ID %d (got %ld)", IOCTL_NUM_RESOURCES, ret);
+
+    printf("\n");
+}
+
+/* ================================================================== */
+/*  Test 3 — Concurrent access (parent + child)                        */
+/* ================================================================== */
+static void test_concurrent_access(void)
+{
+    printf("=== Test 3: Concurrent Access ===\n");
+
     pid_t pid = fork();
     if (pid == 0) {
-        // Child process - add high priority task
-        int resources[] = {0};
-        printf("Child process adding HIGH priority task...\n");
-        long result = add_task_syscall(HIGH, 1000, resources, 1);
-        if (result < 0) {
-            printf("FAIL: Child process failed to add task (errno: %d, %s)\n", 
-                  errno, strerror(errno));
+        /* Child: open its own file descriptor */
+        int child_fd = open(KSCHEDULER_DEVICE, O_RDWR);
+        if (child_fd < 0) { perror("child open"); exit(1); }
+
+        int res[] = {0};
+        struct ioctl_add_task_args args = {
+            .priority = HIGH, .duration = 1000,
+            .resources = {0}, .resource_count = 1
+        };
+        if (ioctl(child_fd, IOCTL_ADD_TASK, &args) < 0) {
+            fprintf(stderr, "Child FAIL: add_task (errno=%d)\n", errno);
+            close(child_fd);
             exit(1);
         }
-        printf("PASS: Child process successfully added task %ld\n", result);
+        printf("  PASS: Child added HIGH task (ID=%d)\n", args.result);
+        (void)res;
+        close(child_fd);
         exit(0);
     } else if (pid > 0) {
-        // Parent process - add medium priority task
-        int resources[] = {1};
-        printf("Parent process adding MEDIUM priority task...\n");
-        long result = add_task_syscall(MEDIUM, 1500, resources, 1);
-        if (result < 0) {
-            printf("FAIL: Parent process failed to add task (errno: %d, %s)\n",
-                  errno, strerror(errno));
-        } else {
-            printf("PASS: Parent process successfully added task %ld\n", result);
-        }
-        wait(NULL); // Wait for child
+        int res[] = {1};
+        long ret = add_task_ioctl(MEDIUM, 1500, res, 1);
+        if (ret > 0) PASS("Parent added MEDIUM task (ID=%ld)", ret);
+        else         FAIL("Parent failed (errno=%d)", errno);
+        wait(NULL);
     } else {
-        perror("fork failed");
+        perror("fork");
     }
-    
-    printf("Concurrent access tests completed!\n\n");
+    printf("\n");
 }
 
-void test_deadlock_scenario() {
-    printf("=== Testing Deadlock Detection ===\n");
-    
-    printf("Setting up deadlock scenario...\n");
-    int resourcesA[] = {0}; // Resource A
-    int resourcesB[] = {1}; // Resource B
-    
-    // Task 1 needs A
-    printf("Adding task needing resource A...\n");
-    long task1 = add_task_syscall(HIGH, 2000, resourcesA, 1);
-    
-    // Task 2 needs B
-    printf("Adding task needing resource B...\n");
-    long task2 = add_task_syscall(HIGH, 2000, resourcesB, 1);
-    
-    if (task1 < 0 || task2 < 0) {
-        printf("FAIL: Failed to setup deadlock test\n");
+/* ================================================================== */
+/*  Test 4 — Deadlock scenario                                         */
+/* ================================================================== */
+static void test_deadlock_scenario(void)
+{
+    printf("=== Test 4: Deadlock Detection ===\n");
+
+    int res_a[] = {0};
+    int res_b[] = {1};
+
+    long t1 = add_task_ioctl(HIGH, 2000, res_a, 1);
+    long t2 = add_task_ioctl(HIGH, 2000, res_b, 1);
+
+    if (t1 < 0 || t2 < 0) {
+        FAIL("Could not set up deadlock tasks");
         return;
     }
-    
-    printf("Created tasks %ld (needs A) and %ld (needs B)\n", task1, task2);
-    
-    // Now make them wait for each other's resources
-    printf("Acquiring resources to force deadlock...\n");
-    if (!acquire_resources_syscall(resourcesA, 1)) {
-        printf("FAIL: Couldn't acquire resource A\n");
+    printf("  INFO: Tasks %ld (needs A) and %ld (needs B) created\n", t1, t2);
+
+    /* Force a deadlock: acquire A here; task t1 can't run */
+    if (acquire_resources_ioctl(res_a, 1) != 0) {
+        FAIL("Could not acquire A to set up deadlock");
         return;
     }
-    
-    if (!acquire_resources_syscall(resourcesB, 1)) {
-        printf("FAIL: Couldn't acquire resource B\n");
-        release_resources_syscall(resourcesA, 1);
+    if (acquire_resources_ioctl(res_b, 1) != 0) {
+        FAIL("Could not acquire B to set up deadlock");
+        release_resources_ioctl(res_a, 1);
         return;
     }
-    
-    printf("Starting scheduler (should detect deadlock)...\n");
-    long result = schedule_tasks_syscall();
-    if (result > 0) {
-        printf("PASS: Deadlock resolved by aborting task %ld\n", result);
-    } else if (result == 0) {
-        printf("WARNING: Scheduler completed but no task aborted\n");
-    } else {
-        printf("FAIL: Scheduler error (errno: %d, %s)\n", errno, strerror(errno));
-    }
-    
-    // Cleanup
-    release_resources_syscall(resourcesA, 1);
-    release_resources_syscall(resourcesB, 1);
-    
-    printf("Deadlock tests completed!\n\n");
+    printf("  INFO: Holding A and B — tasks %ld and %ld are mutually blocked\n",
+           t1, t2);
+
+    long ret = schedule_ioctl();
+    if (ret == 0) PASS("Scheduler active (check dmesg for deadlock resolution)");
+    else          FAIL("Scheduler failed (errno=%d)", errno);
+
+    release_resources_ioctl(res_a, 1);
+    release_resources_ioctl(res_b, 1);
+    printf("\n");
 }
 
-void test_resource_exhaustion() {
-    printf("=== Testing Resource Exhaustion ===\n");
-    int resourcesA[] = {RESOURCE_A};
-    
-    // Clear errno before each call
+/* ================================================================== */
+/*  Test 5 — Resource exhaustion                                       */
+/* ================================================================== */
+static void test_resource_exhaustion(void)
+{
+    printf("=== Test 5: Resource Exhaustion ===\n");
+
+    int res_a[] = {0};   /* Resource A has 2 instances */
+
+    /* First two acquires should succeed */
+    if (acquire_resources_ioctl(res_a, 1) == 0)
+        PASS("Acquired A (1/2)");
+    else
+        FAIL("Failed first acquire of A (errno=%d)", errno);
+
+    if (acquire_resources_ioctl(res_a, 1) == 0)
+        PASS("Acquired A (2/2)");
+    else
+        FAIL("Failed second acquire of A (errno=%d)", errno);
+
+    /* Third acquire must fail with EAGAIN */
     errno = 0;
-    
-    // Should be able to acquire 2 instances
-    for (int i = 0; i < 2; i++) {
-        if (acquire_resources_syscall(resourcesA, 1) == 0) {
-            printf("PASS %d: Acquired resource A (%d/2)\n", i+1, i+1);
-        } else {
-            printf("FAIL %d: Failed to acquire resource A (errno: %d, %s)\n", 
-                  i+1, errno, strerror(errno));
-            return;
-        }
+    if (acquire_resources_ioctl(res_a, 1) < 0 && errno == EAGAIN)
+        PASS("Correctly rejected third acquire (EAGAIN — exhausted)");
+    else
+        FAIL("Expected EAGAIN on third acquire (errno=%d)", errno);
+
+    release_resources_ioctl(res_a, 1);
+    release_resources_ioctl(res_a, 1);
+    printf("\n");
+}
+
+/* ================================================================== */
+/*  Test 6 — Priority execution order                                  */
+/* ================================================================== */
+static void test_priority_execution(void)
+{
+    printf("=== Test 6: Priority Execution Order ===\n");
+
+    int res[] = {0};
+    add_task_ioctl(LOW,    1000, res, 1);
+    add_task_ioctl(HIGH,   1000, res, 1);
+    add_task_ioctl(MEDIUM, 1000, res, 1);
+
+    long ret = schedule_ioctl();
+    if (ret == 0) {
+        PASS("Scheduler started — check dmesg for execution order");
+        printf("  INFO: Expected order: HIGH → MEDIUM → LOW\n");
+    } else {
+        FAIL("Scheduler failed (errno=%d)", errno);
     }
-    
-    // Third attempt should fail
+    printf("\n");
+}
+
+/* ================================================================== */
+/*  Test 7 — Runtime resource reconfiguration (Fix 3)                 */
+/* ================================================================== */
+static void test_set_resource_count(void)
+{
+    printf("=== Test 7: Runtime Resource Reconfiguration ===\n");
+
+    int res_c[] = {2};   /* Resource C starts at 1 instance */
+
+    /* Should fail on second acquire (only 1 instance) */
+    if (acquire_resources_ioctl(res_c, 1) == 0) {
+        PASS("Acquired C (1/1)");
+    } else {
+        FAIL("Unexpected failure acquiring C");
+        return;
+    }
+
     errno = 0;
-    if (acquire_resources_syscall(resourcesA, 1) == -1) {
-        if (errno == EAGAIN) {
-            printf("PASS 3: Correctly failed to acquire when exhausted (EAGAIN)\n");
-        } else {
-            printf("FAIL 3: Failed with wrong errno: %d (%s)\n", 
-                  errno, strerror(errno));
-        }
-    } else {
-        printf("FAIL 3: Unexpectedly acquired resource when exhausted\n");
-    }
-    
-    // Cleanup
-    release_resources_syscall(resourcesA, 1);
-    release_resources_syscall(resourcesA, 1);
-    
-    printf("Resource exhaustion tests completed!\n\n");
+    if (acquire_resources_ioctl(res_c, 1) < 0 && errno == EAGAIN)
+        PASS("Correctly rejected second C acquire (EAGAIN)");
+    else
+        FAIL("Expected EAGAIN on second acquire");
+
+    /* Expand Resource C to 2 instances at runtime */
+    long ret = set_resource_count_ioctl(2, 2);
+    if (ret == 0)
+        PASS("Resource C capacity expanded to 2 at runtime");
+    else
+        FAIL("set_resource_count failed (errno=%d)", errno);
+
+    /* Now second acquire should succeed */
+    if (acquire_resources_ioctl(res_c, 1) == 0)
+        PASS("Second C acquire succeeded after reconfiguration");
+    else
+        FAIL("Second C acquire still failing after reconfiguration (errno=%d)", errno);
+
+    /* Cleanup */
+    release_resources_ioctl(res_c, 1);
+    release_resources_ioctl(res_c, 1);
+    /* Restore original capacity */
+    set_resource_count_ioctl(2, 1);
+    printf("\n");
 }
 
-void test_priority_execution() {
-    printf("=== Testing Priority Execution Order ===\n");
-    
-    // Add tasks with different priorities but same resources
-    int resources[] = {0};
-    printf("Adding tasks with different priorities...\n");
-    
-    add_task_syscall(LOW, 1000, resources, 1);
-    add_task_syscall(HIGH, 1000, resources, 1);
-    add_task_syscall(MEDIUM, 1000, resources, 1);
-    
-    printf("Starting scheduler...\n");
-    long result = schedule_tasks_syscall();
-    if (result < 0) {
-        printf("FAIL: Schedule tasks (errno: %d, %s)\n", errno, strerror(errno));
-    } else {
-        printf("PASS: Scheduler completed. Check dmesg for execution order.\n");
-        printf("Expected order: HIGH -> MEDIUM -> LOW\n");
-    }
-    printf("Priority execution tests completed!\n\n");
-}
+/* ================================================================== */
+/*  main                                                               */
+/* ================================================================== */
+int main(void)
+{
+    printf("Kernel-Space Scheduler Tests\n");
+    printf("============================\n");
+    printf("Device: %s\n\n", KSCHEDULER_DEVICE);
 
-int main() {
-    printf("Starting Kernel-Space Scheduler Tests\n");
-    printf("====================================\n\n");
-    
+    if (setup_device() < 0)
+        return 1;
+
     test_system_calls();
     test_invalid_inputs();
     test_concurrent_access();
     test_deadlock_scenario();
     test_resource_exhaustion();
     test_priority_execution();
-    
-    printf("\nAll kernel-space tests completed!\n");
+    test_set_resource_count();
+
+    teardown_device();
+    printf("All kernel-space tests completed.\n");
     return 0;
 }

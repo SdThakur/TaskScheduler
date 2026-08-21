@@ -5,60 +5,122 @@
 #include <semaphore.h>
 #include <time.h>
 
-// Enum to represent task priority levels
-typedef enum { HIGH, MEDIUM, LOW } priority_t;
+/* Priority levels: HIGH=0 (most urgent) → LOW=2 (least urgent) */
+typedef enum { HIGH = 0, MEDIUM = 1, LOW = 2 } priority_t;
 
-#define NUM_RESOURCES 3  // Number of available resource types
-#define MAX_TASKS 10     // Maximum number of tasks in the system
+#define NUM_RESOURCES       3   /* Number of resource types */
+#define MAX_TASKS           10  /* Maximum tasks the producer will create */
 
-// Structure to represent a task in the system
+/* How long (seconds) a task must wait before its priority is boosted */
+#define AGING_THRESHOLD_SECS  5
+
+/* Structure representing a single task */
 typedef struct task {
-    int id;                     // Unique identifier for the task
-    priority_t priority;        // Priority level of the task
-    int duration;               // Duration of the task
-    int *resources;             // Array of resources required by the task
-    int resource_count;         // Number of resources required
-    time_t enqueue_time;        // Time when the task was added to the queue
-    struct task *next;          // Pointer to the next task in the queue
+    int id;                  /* Unique task identifier */
+    priority_t priority;     /* Current priority (may be boosted by aging) */
+    int duration;            /* Simulated execution duration (seconds) */
+    int *resources;          /* Array of resource IDs required */
+    int resource_count;      /* Length of resources[] */
+    time_t enqueue_time;     /* When the task entered its current queue */
+    struct task *next;       /* Intrusive linked-list pointer */
 } task_t;
 
-// Structure to represent a task queue
+/* Thread-safe FIFO queue */
 typedef struct queue {
-    task_t *front;              // Pointer to the front of the queue
-    task_t *rear;               // Pointer to the rear of the queue
-    pthread_mutex_t lock;       // Mutex to protect queue operations
-    sem_t items;                // Semaphore to track the number of tasks in the queue
+    task_t *front;           /* Oldest task (dequeue end) */
+    task_t *rear;            /* Newest task (enqueue end) */
+    pthread_mutex_t lock;    /* Protects front/rear/structure */
+    sem_t items;             /* Count of items currently in queue */
 } queue_t;
 
-// Structure to manage resources in the system
+/*
+ * Resource manager.
+ *
+ * allocated[res][task_id % MAX_TASKS] == 1 means the task with that id
+ * currently holds an instance of resource `res`.  This matrix is used by
+ * the wait-for-graph deadlock detector.
+ *
+ * max_counts[res] is the configured capacity (changeable at runtime via
+ * set_resource_count()).  counts[res] is the number of currently free
+ * instances.
+ */
 typedef struct {
-    pthread_mutex_t lock;       // Mutex to protect resource operations
-    int counts[NUM_RESOURCES];  // Array to track the count of each resource type
-    int allocated[NUM_RESOURCES][MAX_TASKS];  // Matrix to track resource allocation to tasks
+    pthread_mutex_t lock;
+    int counts[NUM_RESOURCES];                   /* Available instances */
+    int max_counts[NUM_RESOURCES];               /* Maximum capacity (runtime-configurable) */
+    int allocated[NUM_RESOURCES][MAX_TASKS];     /* Allocation matrix */
 } resource_manager_t;
 
-// Function to initialize a queue
+/* ------------------------------------------------------------------ */
+/*  Queue operations                                                    */
+/* ------------------------------------------------------------------ */
+
+/** Initialise a queue to an empty state */
 void init_queue(queue_t *q);
 
-// Function to add a task to the queue
+/** Enqueue task at the rear; sets task->enqueue_time to now */
 void enqueue(queue_t *q, task_t *task);
 
-// Function to remove and return a task from the queue
+/**
+ * Dequeue the front task.
+ * Returns NULL immediately if the queue is empty (non-blocking).
+ */
 task_t *dequeue(queue_t *q);
 
-// Function to check if the queue is empty
+/** Return non-zero if the queue is empty */
 int is_empty(queue_t *q);
 
-// Function to destroy a queue and release resources
+/** Drain and free all tasks; destroy mutex and semaphore */
 void destroy_queue(queue_t *q);
 
-// Function to initialize the resource manager
+/* ------------------------------------------------------------------ */
+/*  Resource manager                                                    */
+/* ------------------------------------------------------------------ */
+
+/** Initialise resource manager (all counts/allocations zeroed) */
 void init_resource_manager(resource_manager_t *rm);
 
-// Function to detect deadlocks in the system
+/**
+ * set_resource_count - change a resource's maximum capacity at runtime.
+ * @rm:          resource manager
+ * @resource_id: 0=A, 1=B, 2=C
+ * @new_count:   new maximum instance count (must be >= 1)
+ *
+ * Adjusts the available count by the same delta (increase/decrease).
+ * Returns 0 on success, -1 on invalid arguments.
+ */
+int set_resource_count(resource_manager_t *rm, int resource_id, int new_count);
+
+/* ------------------------------------------------------------------ */
+/*  Deadlock detection — wait-for graph with DFS cycle detection        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * detect_deadlock - check for a true circular wait among waiting tasks.
+ *
+ * Builds a wait-for graph: edge T1→T2 if T1 needs a resource that T2
+ * (also in the waiting queue) holds.  Runs DFS to find a back-edge
+ * (cycle).  Returns 1 only on a confirmed circular dependency; returns 0
+ * for mere resource contention (blocked by a running task).
+ */
 int detect_deadlock(resource_manager_t *rm, queue_t *waiting_queue);
 
-// Function to check and handle task aging in the queue
-void check_aging(queue_t *q);
+/* ------------------------------------------------------------------ */
+/*  Aging — physical requeue between priority queues                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * check_aging - scan @src and physically move aged tasks to their new queue.
+ *
+ * Any task in @src that has waited longer than AGING_THRESHOLD_SECS and is
+ * not already at HIGH priority has its priority decremented (boosted) and is
+ * removed from @src and re-enqueued into @high, @medium, or @low as
+ * appropriate.  Tasks that do not qualify stay in @src with their original
+ * enqueue_time preserved.
+ *
+ * This replaces the old in-place priority update that left tasks physically
+ * in the wrong queue.
+ */
+void check_aging(queue_t *src, queue_t *high, queue_t *medium, queue_t *low);
 
 #endif /* QUEUE_H */

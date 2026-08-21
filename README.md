@@ -283,12 +283,48 @@ Releases previously acquired resources back to the pool.
 
 ---
 
-## Known Limitations
+---
 
-- **Syscall numbers are hardcoded** (`449–452`) in `kernel_tests.c`. They must be registered in the kernel's syscall table and will not work on an unmodified stock kernel without patching.
-- **User-space aging** updates the `priority` field in-place but does not physically move tasks between queues. The boosted priority takes effect on the next scheduling cycle.
-- **Resource counts are fixed** at startup and cannot be changed at runtime.
-- The **deadlock detector** uses a heuristic (all waiting tasks blocked) rather than a full cycle-detection graph. False positives are possible under heavy load.
+## ioctl Interface (Kernel Module)
+
+The kernel module now exposes all operations through the `/dev/kscheduler` character device using `ioctl`. This replaces the original hardcoded syscall numbers and works on **any unmodified Linux kernel** with the module loaded.
+
+| Command | Description |
+|---|---|
+| `IOCTL_ADD_TASK` | Add a new task; returns task ID in `args.result` |
+| `IOCTL_SCHEDULE` | Start the scheduler kthread |
+| `IOCTL_ACQUIRE_RES` | Atomically acquire all requested resources |
+| `IOCTL_RELEASE_RES` | Release held resources |
+| `IOCTL_SET_RES_COUNT` | Change a resource's capacity at runtime |
+
+**Usage from C:**
+```c
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include "kernel_space/kqueue_ioctl.h"
+
+int fd = open("/dev/kscheduler", O_RDWR);
+
+struct ioctl_add_task_args args = {
+    .priority = 0, .duration = 1000,
+    .resources = {0, 1}, .resource_count = 2
+};
+ioctl(fd, IOCTL_ADD_TASK, &args);
+printf("Task ID: %d\n", args.result);
+```
+
+---
+
+## Design Improvements
+
+The following limitations from the initial version have been resolved:
+
+| Limitation | Resolution |
+|---|---|
+| Hardcoded syscall numbers (449–452) required kernel patching | Replaced with `ioctl` character device `/dev/kscheduler` — works on any unmodified kernel |
+| Aging only updated priority in-place; tasks stayed in the wrong queue | `check_aging()` now atomically extracts aged tasks and re-enqueues them into the correct priority queue immediately |
+| Resource counts (A:2, B:3, C:1) fixed at startup | `set_resource_count()` / `IOCTL_SET_RES_COUNT` allow runtime reconfiguration with spinlock protection |
+| Deadlock detector used a heuristic (all tasks blocked = deadlock) | Replaced with a proper **wait-for graph cycle detection** (DFS); only declares deadlock on a confirmed circular dependency |
 
 ---
 
@@ -296,3 +332,4 @@ Releases previously acquired resources back to the pool.
 
 This project is licensed under the **GNU General Public License v2.0**.  
 See <https://www.gnu.org/licenses/old-licenses/gpl-2.0.en.html> for full terms.
+

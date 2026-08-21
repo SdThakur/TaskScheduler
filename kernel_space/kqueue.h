@@ -7,6 +7,10 @@
 #include <linux/wait.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
+#include <linux/cdev.h>
+
+/* Shared ioctl interface (structs + command numbers) */
+#include "kqueue_ioctl.h"
 
 #define NUM_RESOURCES 3
 #define MAX_TASKS 100
@@ -40,7 +44,7 @@ typedef struct kernel_task {
     int id;
     priority_t priority;
     task_state_t state;
-    int duration; // ms
+    int duration; /* ms */
     int resource_count;
     int *resources;
     ktime_t enqueue_time;
@@ -49,9 +53,9 @@ typedef struct kernel_task {
 
 /* Resource tracking */
 typedef struct {
-    int count;
-    int max_count;
-    int holders[MAX_TASKS]; // Tracks which tasks hold this resource
+    int count;      /* currently available instances */
+    int max_count;  /* maximum (configurable at runtime) */
+    int holders[MAX_TASKS]; /* 1 if task i holds this resource */
 } resource_info_t;
 
 /* Resource manager */
@@ -72,22 +76,36 @@ typedef struct {
     unsigned long aging_threshold_ms;
 } kernel_scheduler_t;
 
-/* System call declarations */
-asmlinkage long sys_add_task(int priority, int duration, 
-                           const int __user *resources, 
-                           int resource_count);
+/* ------------------------------------------------------------------ */
+/*  System call declarations (require kernel patching to be reachable  */
+/*  from user space; the ioctl interface is preferred for modules)     */
+/* ------------------------------------------------------------------ */
+asmlinkage long sys_add_task(int priority, int duration,
+                             const int __user *resources,
+                             int resource_count);
 asmlinkage long sys_schedule_tasks(void);
 asmlinkage long sys_acquire_resources(const int __user *resources,
-                                    int resource_count);
+                                      int resource_count);
 asmlinkage long sys_release_resources(const int __user *resources,
-                                    int resource_count);
+                                      int resource_count);
 
-/* Internal API */
-int kqueue_init_scheduler(void);
+/* ------------------------------------------------------------------ */
+/*  Internal API                                                        */
+/* ------------------------------------------------------------------ */
+int  kqueue_init_scheduler(void);
 void kqueue_cleanup_scheduler(void);
-int add_task_to_queue(int priority, int duration,
-                     const int *resources, int resource_count);
-int acquire_resources(const int *resources, int resource_count, int task_id);
+int  add_task_to_queue(int priority, int duration,
+                       const int *resources, int resource_count);
+int  acquire_resources(const int *resources, int resource_count, int task_id);
 void release_resources(const int *resources, int resource_count, int task_id);
+
+/**
+ * kqueue_set_resource_count - change a resource's capacity at runtime
+ * @resource_id: 0=A, 1=B, 2=C
+ * @new_count:   new maximum (>= 1); adjusts available count by the delta
+ *
+ * Returns 0 on success, -EINVAL for bad arguments.
+ */
+int kqueue_set_resource_count(int resource_id, int new_count);
 
 #endif /* _KQUEUE_H */

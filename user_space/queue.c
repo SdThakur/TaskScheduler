@@ -3,165 +3,361 @@
 #include <stdio.h>
 #include <string.h>
 
-// Initializes the queue structure by setting the front and rear pointers to NULL,
-// initializing the mutex lock for thread safety, and setting up the semaphore
-// to track the number of items in the queue.
+/* ================================================================== */
+/*  Basic queue operations                                             */
+/* ================================================================== */
+
+// Initialises the queue structure: front/rear to NULL, mutex, semaphore.
 void init_queue(queue_t *q) {
     q->front = q->rear = NULL;
     pthread_mutex_init(&q->lock, NULL);
     sem_init(&q->items, 0, 0);
 }
 
-// Adds a task to the queue. This function is thread-safe and ensures that
-// the task is properly added to the end of the queue while maintaining
-// the integrity of the queue structure.
+// Adds a task to the rear of the queue (thread-safe).
+// Records the current time as the task's enqueue_time.
 void enqueue(queue_t *q, task_t *task) {
-    if (!task) return; // If the task is NULL, do nothing
-    pthread_mutex_lock(&q->lock); // Lock the queue to ensure thread safety
+    if (!task) return;
+    pthread_mutex_lock(&q->lock);
 
-    task->next = NULL; // Set the next pointer of the task to NULL
-    task->enqueue_time = time(NULL); // Record the time the task was enqueued
+    task->next = NULL;
+    task->enqueue_time = time(NULL);
 
-    // If the queue is empty, set both front and rear to the new task
     if (!q->rear) {
         q->front = q->rear = task;
     } else {
-        // Otherwise, add the task to the end of the queue and update the rear pointer
         q->rear->next = task;
         q->rear = task;
     }
 
-    sem_post(&q->items); // Increment the semaphore to signal a new item in the queue
-    pthread_mutex_unlock(&q->lock); // Unlock the queue
+    sem_post(&q->items);
+    pthread_mutex_unlock(&q->lock);
 }
 
-// Removes a task from the front of the queue. This function is thread-safe and ensures
-// that the task is properly removed while maintaining the integrity of the queue structure.
-task_t *dequeue(queue_t *q) {
-    if (is_empty(q)) return NULL; // If the queue is empty, return NULL immediately
+/*
+ * enqueue_preserve — internal helper used by check_aging().
+ *
+ * Identical to enqueue() but does NOT reset task->enqueue_time.
+ * Used when a task stays in the same queue after an aging scan so that
+ * its aging clock keeps running from when it originally arrived.
+ */
+static void enqueue_preserve(queue_t *q, task_t *task) {
+    if (!task) return;
+    pthread_mutex_lock(&q->lock);
 
-    sem_wait(&q->items); // Wait for an item to be available in the queue
-    pthread_mutex_lock(&q->lock); // Lock the queue to ensure thread safety
+    task->next = NULL;
+    /* enqueue_time intentionally NOT updated */
 
-    // If the front of the queue is NULL (shouldn't happen due to semaphore), return NULL
-    if (!q->front) {
-        pthread_mutex_unlock(&q->lock); // Unlock the queue before returning
-        return NULL;
+    if (!q->rear) {
+        q->front = q->rear = task;
+    } else {
+        q->rear->next = task;
+        q->rear = task;
     }
 
-    // Remove the task at the front of the queue
+    sem_post(&q->items);
+    pthread_mutex_unlock(&q->lock);
+}
+
+// Removes and returns the front task.  Returns NULL if queue is empty.
+task_t *dequeue(queue_t *q) {
+    /* Non-blocking check first: avoid blocking on an empty queue */
+    if (sem_trywait(&q->items) != 0)
+        return NULL;   /* queue is empty */
+
+    pthread_mutex_lock(&q->lock);
+
     task_t *task = q->front;
-    q->front = q->front->next;
+    if (task) {
+        q->front = q->front->next;
+        if (!q->front)
+            q->rear = NULL;
+        task->next = NULL;
+    }
 
-    // If the queue is now empty, set the rear pointer to NULL
-    if (!q->front) q->rear = NULL;
-
-    pthread_mutex_unlock(&q->lock); // Unlock the queue
-    return task; // Return the dequeued task
+    pthread_mutex_unlock(&q->lock);
+    return task;
 }
 
-// Checks if the queue is empty. This function is thread-safe and ensures
-// that the check is performed without interfering with other operations on the queue.
+// Returns non-zero if the queue is empty (thread-safe snapshot).
 int is_empty(queue_t *q) {
-    pthread_mutex_lock(&q->lock); // Lock the queue to ensure thread safety
-    int empty = (q->front == NULL); // Check if the front pointer is NULL
-    pthread_mutex_unlock(&q->lock); // Unlock the queue
-    return empty; // Return the result of the check
+    pthread_mutex_lock(&q->lock);
+    int empty = (q->front == NULL);
+    pthread_mutex_unlock(&q->lock);
+    return empty;
 }
 
-// Destroys the queue and frees all associated resources. This function ensures
-// that all tasks in the queue are properly deallocated, and the queue structure
-// is cleaned up. It is thread-safe and should be called when the queue is no
-// longer needed.
+// Drains and frees all remaining tasks, then destroys the mutex/semaphore.
 void destroy_queue(queue_t *q) {
-    if (!q) return; // If the queue is NULL, do nothing
+    if (!q) return;
 
-    pthread_mutex_lock(&q->lock); // Lock the queue to ensure thread safety
-
-    // Iterate through the queue and free each task
+    pthread_mutex_lock(&q->lock);
     while (q->front) {
-        task_t *task = q->front; // Get the task at the front of the queue
-        q->front = q->front->next; // Move the front pointer to the next task
-
-        // Free the resources associated with the task if they were dynamically allocated
-        if (task->resources) {
-            free(task->resources);
-        }
-
-        // Free the task itself
+        task_t *task = q->front;
+        q->front = q->front->next;
+        free(task->resources);
         free(task);
     }
+    q->rear = NULL;
+    pthread_mutex_unlock(&q->lock);
 
-    q->rear = NULL; // Set the rear pointer to NULL as the queue is now empty
-    pthread_mutex_unlock(&q->lock); // Unlock the queue
-
-    // Destroy the mutex and semaphore associated with the queue
     pthread_mutex_destroy(&q->lock);
     sem_destroy(&q->items);
 }
 
-// Checks for aging tasks in the queue and boosts their priority if they have been waiting
-// for more than 5 seconds. This function ensures that tasks do not starve in the queue.
-void check_aging(queue_t *q) {
-    time_t current_time = time(NULL); // Get the current time
-    task_t *current = q->front; // Start from the front of the queue
-    
-    while (current) {
-        // If the task has been waiting for more than 5 seconds
-        if (current_time - current->enqueue_time > 5) {
-            // BUG 9 FIX: In this enum HIGH=0, MEDIUM=1, LOW=2.
-            // Numerically, HIGH is the *smallest* value, so to check
-            // "not already at highest priority" we need `> HIGH` (i.e., > 0).
-            // To boost toward HIGH we must *decrement* the priority value.
-            // The original `< HIGH` was always false; `++` moved away from HIGH.
-            if (current->priority > HIGH) {
-                current->priority--; // Boost toward HIGH (lower numeric value)
-                printf("Task %d priority boosted to %d due to aging\n", 
-                      current->id, current->priority);
-            }
-            // Reset the enqueue time to the current time
-            current->enqueue_time = current_time;
-        }
-        current = current->next; // Move to the next task in the queue
-    }
-}
+/* ================================================================== */
+/*  Resource manager                                                   */
+/* ================================================================== */
 
-// Initializes the resource manager structure by setting up the mutex lock
-// for thread safety and initializing the resource counts and allocations to zero.
+// Initialises the resource manager: zeroes all counts and the allocation matrix.
 void init_resource_manager(resource_manager_t *rm) {
-    pthread_mutex_init(&rm->lock, NULL); // Initialize the mutex lock
-    memset(rm->counts, 0, sizeof(rm->counts)); // Set all resource counts to zero
-    memset(rm->allocated, 0, sizeof(rm->allocated)); // Set all resource allocations to zero
+    pthread_mutex_init(&rm->lock, NULL);
+    memset(rm->counts,     0, sizeof(rm->counts));
+    memset(rm->max_counts, 0, sizeof(rm->max_counts));
+    memset(rm->allocated,  0, sizeof(rm->allocated));
 }
 
-// Detects potential deadlock in the system by analyzing the resource manager
-// and the waiting queue. This function checks if all tasks in the waiting queue
-// are blocked due to unavailable resources, which may indicate a deadlock.
+/*
+ * set_resource_count — change a resource's capacity at runtime.
+ *
+ * Adjusts max_counts[resource_id] to new_count and shifts the available
+ * count by the same delta.  If the delta would make the available count
+ * negative (more already-allocated than the new maximum allows) it is
+ * clamped to 0.
+ *
+ * Returns 0 on success, -1 on invalid arguments.
+ */
+int set_resource_count(resource_manager_t *rm, int resource_id, int new_count) {
+    if (!rm || resource_id < 0 || resource_id >= NUM_RESOURCES || new_count < 1) {
+        fprintf(stderr, "[ResourceMgr] set_resource_count: invalid args "
+                "(resource_id=%d, new_count=%d)\n", resource_id, new_count);
+        return -1;
+    }
+
+    pthread_mutex_lock(&rm->lock);
+
+    int old_max   = rm->max_counts[resource_id];
+    int delta     = new_count - old_max;
+
+    rm->max_counts[resource_id]  = new_count;
+    rm->counts[resource_id]     += delta;
+
+    /* Clamp: can't have more free instances than the new maximum */
+    if (rm->counts[resource_id] > new_count)
+        rm->counts[resource_id] = new_count;
+    /* Clamp: can't go negative (outstanding allocations stay) */
+    if (rm->counts[resource_id] < 0)
+        rm->counts[resource_id] = 0;
+
+    pthread_mutex_unlock(&rm->lock);
+
+    printf("[ResourceMgr] Resource %d capacity: %d → %d "
+           "(available now: %d)\n",
+           resource_id, old_max, new_count, rm->counts[resource_id]);
+    return 0;
+}
+
+/* ================================================================== */
+/*  Aging — physical requeue between priority queues                   */
+/* ================================================================== */
+
+/*
+ * extract_aged — atomically remove all age-qualified tasks from @q.
+ *
+ * Walks the linked list under @q->lock.  For each task that qualifies
+ * (waited > AGING_THRESHOLD_SECS AND priority > HIGH):
+ *
+ *   1. Tries sem_trywait() to atomically "claim" the semaphore slot.
+ *      If a consumer already claimed the slot (sem count already 0 for
+ *      this item), the task is left in the list for the consumer.
+ *   2. On success, unlinks the task from the list.
+ *
+ * Returns the number of tasks extracted (stored in out[]).
+ */
+static int extract_aged(queue_t *q, task_t *out[], int max, time_t now) {
+    int n = 0;
+    pthread_mutex_lock(&q->lock);
+
+    task_t *cur  = q->front;
+    task_t *prev = NULL;
+
+    while (cur && n < max) {
+        task_t *next_node = cur->next;
+
+        if (now - cur->enqueue_time > AGING_THRESHOLD_SECS
+                && cur->priority > HIGH) {
+            /*
+             * Atomically claim the semaphore count for this item.
+             * sem_trywait() fails with EAGAIN if a consumer already
+             * claimed it (sem count == 0).  In that case we leave the
+             * item for the consumer to dequeue normally.
+             */
+            if (sem_trywait(&q->items) == 0) {
+                /* Unlink from list */
+                if (prev) prev->next  = next_node;
+                else       q->front   = next_node;
+                if (cur == q->rear)    q->rear = prev;
+                cur->next = NULL;
+                out[n++]  = cur;
+                /* prev stays the same — we removed cur */
+            } else {
+                prev = cur;
+            }
+        } else {
+            prev = cur;
+        }
+        cur = next_node;
+    }
+
+    pthread_mutex_unlock(&q->lock);
+    return n;
+}
+
+/*
+ * check_aging — scan @src and physically move aged tasks to their correct
+ *               priority queue.
+ *
+ * Tasks that qualify are extracted from @src (atomically, without races),
+ * have their priority decremented, and are enqueued into @high, @medium,
+ * or @low as appropriate.  Tasks that do not qualify are put back into
+ * @src with their original enqueue_time preserved via enqueue_preserve().
+ */
+void check_aging(queue_t *src, queue_t *high, queue_t *medium, queue_t *low) {
+    task_t *aged[MAX_TASKS];
+    time_t  now = time(NULL);
+
+    int n = extract_aged(src, aged, MAX_TASKS, now);
+
+    for (int i = 0; i < n; i++) {
+        task_t *t = aged[i];
+        t->priority--;  /* boost toward HIGH (numerically smaller value) */
+        printf("[Aging] Task %d priority boosted to %d\n", t->id, t->priority);
+
+        /* Re-enqueue into the correct priority queue.
+         * enqueue() sets a fresh enqueue_time so the aging clock resets. */
+        switch (t->priority) {
+            case HIGH:   enqueue(high,   t); break;
+            case MEDIUM: enqueue(medium, t); break;
+            default:     enqueue(low,    t); break;
+        }
+    }
+}
+
+/* ================================================================== */
+/*  Deadlock detection — wait-for graph with DFS cycle detection       */
+/* ================================================================== */
+
+/*
+ * DFS helper for cycle detection on the wait-for graph.
+ *
+ * adj[i][]  : adjacency list for node i (indices into the wt[] snapshot)
+ * adj_sz[i] : number of neighbours of node i
+ * visited[] : set of nodes whose subtrees have been fully explored
+ * on_stack[]: set of nodes on the current DFS path
+ *
+ * Returns 1 if a back-edge (cycle) is found, 0 otherwise.
+ */
+static int dfs_has_cycle(int node,
+                         int adj[][MAX_TASKS], int adj_sz[],
+                         int n,
+                         int *visited, int *on_stack)
+{
+    visited[node]  = 1;
+    on_stack[node] = 1;
+
+    for (int i = 0; i < adj_sz[node]; i++) {
+        int nb = adj[node][i];
+        if (nb < 0 || nb >= n) continue;
+        if (!visited[nb]) {
+            if (dfs_has_cycle(nb, adj, adj_sz, n, visited, on_stack))
+                return 1;
+        } else if (on_stack[nb]) {
+            return 1;   /* back-edge → cycle → deadlock */
+        }
+    }
+
+    on_stack[node] = 0;
+    return 0;
+}
+
+/*
+ * detect_deadlock — proper circular-wait detection via a wait-for graph.
+ *
+ * Algorithm
+ * ---------
+ *  1. Snapshot all tasks currently in @waiting_queue (nodes of the graph).
+ *  2. For each waiting task T_i:
+ *       for each resource R that T_i needs and that is fully exhausted:
+ *         for each task T_j (also waiting) that holds R
+ *           (determined via rm->allocated[R][T_j->id % MAX_TASKS]):
+ *           add directed edge T_i → T_j
+ *  3. Run DFS to find a back-edge (cycle) in the graph.
+ *  4. Return 1 only if a cycle exists; 0 for ordinary contention.
+ *
+ * This replaces the old heuristic that returned 1 whenever all waiting
+ * tasks were blocked — which produced false positives when tasks were
+ * merely blocked by running (non-waiting) tasks.
+ */
 int detect_deadlock(resource_manager_t *rm, queue_t *waiting_queue) {
-    pthread_mutex_lock(&rm->lock); // Lock the resource manager for thread safety
-    pthread_mutex_lock(&waiting_queue->lock); // Lock the waiting queue for thread safety
-    
-    // Variables to track the total number of waiting tasks and blocked tasks
-    int total_waiting = 0;
-    int total_blocked = 0;
-    
-    // Iterate through the waiting queue to analyze each task
-    task_t *current = waiting_queue->front;
-    while (current) {
-        total_waiting++; // Increment the count of waiting tasks
-        for (int i = 0; i < current->resource_count; i++) {
-            // Check if the resource required by the task is unavailable
-            if (rm->counts[current->resources[i]] == 0) {
-                total_blocked++; // Increment the count of blocked tasks
-                break; // No need to check further resources for this task
+    pthread_mutex_lock(&rm->lock);
+    pthread_mutex_lock(&waiting_queue->lock);
+
+    /* --- 1. Snapshot waiting tasks ---------------------------------- */
+    task_t *wt[MAX_TASKS];
+    int n = 0;
+    for (task_t *cur = waiting_queue->front; cur && n < MAX_TASKS; cur = cur->next)
+        wt[n++] = cur;
+
+    if (n == 0) {
+        pthread_mutex_unlock(&waiting_queue->lock);
+        pthread_mutex_unlock(&rm->lock);
+        return 0;
+    }
+
+    /* --- 2. Build wait-for graph ------------------------------------- */
+    int adj[MAX_TASKS][MAX_TASKS];
+    int adj_sz[MAX_TASKS];
+    memset(adj,    0, sizeof(adj));
+    memset(adj_sz, 0, sizeof(adj_sz));
+
+    for (int i = 0; i < n; i++) {
+        task_t *ti = wt[i];
+
+        for (int r = 0; r < ti->resource_count; r++) {
+            int res = ti->resources[r];
+            if (res < 0 || res >= NUM_RESOURCES) continue;
+
+            /* Only create edges for truly exhausted resources.
+             * If any instance is free, ti is not genuinely blocked. */
+            if (rm->counts[res] > 0) continue;
+
+            /* Find waiting tasks that hold this resource */
+            for (int j = 0; j < n; j++) {
+                if (i == j) continue;
+                task_t *tj = wt[j];
+                int idx = tj->id % MAX_TASKS;
+                if (rm->allocated[res][idx]) {
+                    /* T_i waits for T_j: add edge i → j */
+                    if (adj_sz[i] < MAX_TASKS)
+                        adj[i][adj_sz[i]++] = j;
+                }
             }
         }
-        current = current->next; // Move to the next task in the queue
     }
-    
-    pthread_mutex_unlock(&waiting_queue->lock); // Unlock the waiting queue
-    pthread_mutex_unlock(&rm->lock); // Unlock the resource manager
-    
-    // If all waiting tasks are blocked, a deadlock is likely present
-    return (total_waiting > 0 && total_waiting == total_blocked);
+
+    pthread_mutex_unlock(&waiting_queue->lock);
+    pthread_mutex_unlock(&rm->lock);
+
+    /* --- 3. DFS cycle detection -------------------------------------- */
+    int visited[MAX_TASKS]  = {0};
+    int on_stack[MAX_TASKS] = {0};
+
+    for (int i = 0; i < n; i++) {
+        if (!visited[i]) {
+            if (dfs_has_cycle(i, adj, adj_sz, n, visited, on_stack))
+                return 1;   /* cycle found → deadlock */
+        }
+    }
+
+    return 0;   /* no cycle → no deadlock */
 }

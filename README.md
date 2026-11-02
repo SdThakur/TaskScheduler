@@ -209,22 +209,45 @@ All tasks completed. System exiting normally.
 
 ## Testing
 
-### User-Space Tests
+### Automated Test Suite
 
 ```bash
 cd tests
-./user_test
+make test
+# Builds and runs both unit tests and the 1,000-task automated stress test
 ```
 
+### 1. User-Space Unit Tests (`./user_test`)
 Covers:
-- Basic enqueue / dequeue correctness
-- FIFO ordering within a single queue
-- Thread-safety under concurrent producer/consumer load
+- Basic enqueue / dequeue correctness & FIFO ordering
+- Atomic resource manager (all-or-nothing acquisition, invariant validation)
+- Multi-threaded producer-consumer concurrency
+- Deadlock detection verification via Wait-For Graph (WFG) DFS
 
-### Kernel-Space Tests
+### 2. High-Throughput Stress Test (`./stress_test`)
+Simulates heavy concurrent multi-client load across High, Medium, and Low priority tiers:
+- **1,000 tasks** generated dynamically by 4 concurrent producers
+- **8 concurrent consumers** executing tasks in strict priority order
+- Continuous invariant checks ensuring `0 <= counts[res] <= max_counts[res]`
+- Strict conservation validation (`completed + aborted == 1000`)
+- Performance throughput and latency metrics reported on completion
+
+### 3. Sanitizers & Memory Leak Verification
+```bash
+# Build with AddressSanitizer and UndefinedBehaviorSanitizer
+make asan && ./stress_test
+
+# Build with ThreadSanitizer (race condition verification)
+make tsan && ./stress_test
+
+# Run complete Valgrind memory leak check
+make valgrind
+```
+
+### 4. Kernel-Space Tests (`./kernel_test`)
 
 > ⚠️ Load the kernel module first: `sudo insmod kernel_space/kqueue.ko`  
-> Syscall numbers `449–452` must be registered in your kernel's syscall table.
+> Works on any standard Linux kernel with `/dev/kscheduler`.
 
 ```bash
 cd tests
@@ -233,12 +256,13 @@ cd tests
 
 | Test | What It Verifies |
 |---|---|
-| `test_system_calls` | All 4 syscalls return correct values under valid input |
+| `test_system_calls` | All 4 syscalls/ioctls return correct values under valid input |
 | `test_invalid_inputs` | Invalid priority/duration/resource count/ID rejected with `EINVAL` |
 | `test_concurrent_access` | Fork-based concurrent task submission from parent and child |
 | `test_deadlock_scenario` | Scheduler detects and resolves a circular resource-wait scenario |
 | `test_resource_exhaustion` | Third acquire of a 2-instance resource correctly returns `EAGAIN` |
 | `test_priority_execution` | Tasks added out-of-order execute in HIGH → MEDIUM → LOW sequence |
+| `test_set_resource_count` | Dynamic runtime capacity expansion and shrinking under spinlock |
 
 ---
 
@@ -317,14 +341,18 @@ printf("Task ID: %d\n", args.result);
 
 ## Design Improvements
 
-The following limitations from the initial version have been resolved:
+The following limitations and architectural issues have been resolved:
 
-| Limitation | Resolution |
+| Limitation / Bug | Resolution |
 |---|---|
 | Hardcoded syscall numbers (449–452) required kernel patching | Replaced with `ioctl` character device `/dev/kscheduler` — works on any unmodified kernel |
-| Aging only updated priority in-place; tasks stayed in the wrong queue | `check_aging()` now atomically extracts aged tasks and re-enqueues them into the correct priority queue immediately |
+| Aging only updated priority in-place; tasks stayed in the wrong queue | `check_aging()` now atomically extracts aged tasks under lock and re-enqueues them into the correct priority queue immediately |
 | Resource counts (A:2, B:3, C:1) fixed at startup | `set_resource_count()` / `IOCTL_SET_RES_COUNT` allow runtime reconfiguration with spinlock protection |
-| Deadlock detector used a heuristic (all tasks blocked = deadlock) | Replaced with a proper **wait-for graph cycle detection** (DFS); only declares deadlock on a confirmed circular dependency |
+| Deadlock detector used a heuristic (all tasks blocked = deadlock) | Replaced with a proper **Wait-For Graph (WFG) cycle detection via DFS** in both user and kernel space |
+| TOCTOU race condition in resource checking & acquisition | Replaced separate check/acquire with atomic `try_acquire_resources()`, ensuring all-or-nothing allocation within a single lock |
+| Kernel PID buffer overflow (`holders[MAX_TASKS]` indexed by PID) | Bounded holder slots to `MAX_RESOURCE_INSTANCES` (instances per resource), ensuring memory safety for any PID |
+| Kernel scheduler lock serialized execution | Dispatched task execution to Linux system workqueue (`schedule_work`), enabling concurrent non-blocking execution |
+| Lack of high-throughput validation | Built automated stress test suite (`stress_test.c`) executing 1,000+ tasks with continuous invariant and leak checks |
 
 ---
 

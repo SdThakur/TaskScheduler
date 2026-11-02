@@ -16,16 +16,15 @@ resource_manager_t resource_mgr;
 pthread_mutex_t task_count_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Task/system state flags */
-volatile int task_count      = 0;
+volatile int task_count        = 0;
+volatile int completed_count   = 0;
+volatile int aborted_count     = 0;
 volatile int producer_finished = 0;
-volatile int all_tasks_done  = 0;
-volatile int force_shutdown  = 0;
+volatile int all_tasks_done    = 0;
+volatile int force_shutdown    = 0;
 
 /* Function prototypes */
 void print_status(const char *message);
-int  can_acquire_resources(int *resources, int count);
-void acquire_resources(int *resources, int count, int task_id);
-void release_resources(int *resources, int count, int task_id);
 void *producer(void *arg);
 void *consumer(void *arg);
 void *check_waiting_queue(void *arg);
@@ -34,82 +33,24 @@ void *check_waiting_queue(void *arg);
 void print_status(const char *message) {
     pthread_mutex_lock(&task_count_lock);
     printf("\n=== STATUS: %s ===\n", message);
-    printf("Tasks pending: %d (Producer: %s)\n", task_count,
+    printf("Tasks pending: %d | Completed: %d | Aborted: %d | Producer: %s\n",
+           task_count, completed_count, aborted_count,
            producer_finished ? "Finished" : "Running");
-    printf("Queues — High: %s  Medium: %s  Low: %s  Waiting: %s\n",
-           is_empty(&high_priority)   ? "empty" : "has tasks",
-           is_empty(&medium_priority) ? "empty" : "has tasks",
-           is_empty(&low_priority)    ? "empty" : "has tasks",
-           is_empty(&waiting_queue)   ? "empty" : "has tasks");
+    printf("Queues — High: %s (%d) | Med: %s (%d) | Low: %s (%d) | Waiting: %s (%d)\n",
+           is_empty(&high_priority)   ? "empty" : "active", queue_size(&high_priority),
+           is_empty(&medium_priority) ? "empty" : "active", queue_size(&medium_priority),
+           is_empty(&low_priority)    ? "empty" : "active", queue_size(&low_priority),
+           is_empty(&waiting_queue)   ? "empty" : "active", queue_size(&waiting_queue));
     printf("Resources — A: %d/%d  B: %d/%d  C: %d/%d\n",
            resource_mgr.counts[0], resource_mgr.max_counts[0],
            resource_mgr.counts[1], resource_mgr.max_counts[1],
            resource_mgr.counts[2], resource_mgr.max_counts[2]);
-    printf("================================\n");
+    printf("==================================================\n");
     pthread_mutex_unlock(&task_count_lock);
 }
 
 /* ------------------------------------------------------------------ */
-/*  Resource helpers                                                    */
-/* ------------------------------------------------------------------ */
-
-/*
- * can_acquire_resources — check whether all requested resources are
- * currently available (without actually acquiring them).
- */
-int can_acquire_resources(int *resources, int count) {
-    pthread_mutex_lock(&resource_mgr.lock);
-    for (int i = 0; i < count; i++) {
-        int res = resources[i];
-        if (res < 0 || res >= NUM_RESOURCES || resource_mgr.counts[res] <= 0) {
-            pthread_mutex_unlock(&resource_mgr.lock);
-            return 0;
-        }
-    }
-    pthread_mutex_unlock(&resource_mgr.lock);
-    return 1;
-}
-
-/*
- * acquire_resources — decrement available counts and record allocation.
- *
- * FIX (deadlock detection): uses task_id % MAX_TASKS as the index into
- * the allocated[][] matrix so that detect_deadlock() can build accurate
- * wait-for graph edges.  Previously the global task_count was used, which
- * was incorrect (task_count changes while tasks run).
- */
-void acquire_resources(int *resources, int count, int task_id) {
-    pthread_mutex_lock(&resource_mgr.lock);
-    for (int i = 0; i < count; i++) {
-        int res = resources[i];
-        if (res >= 0 && res < NUM_RESOURCES) {
-            resource_mgr.counts[res]--;
-            resource_mgr.allocated[res][task_id % MAX_TASKS] = 1;
-        }
-    }
-    pthread_mutex_unlock(&resource_mgr.lock);
-}
-
-/*
- * release_resources — increment available counts and clear allocation.
- */
-void release_resources(int *resources, int count, int task_id) {
-    pthread_mutex_lock(&resource_mgr.lock);
-    for (int i = 0; i < count; i++) {
-        int res = resources[i];
-        if (res >= 0 && res < NUM_RESOURCES) {
-            resource_mgr.counts[res]++;
-            /* Clamp: never exceed the configured maximum */
-            if (resource_mgr.counts[res] > resource_mgr.max_counts[res])
-                resource_mgr.counts[res] = resource_mgr.max_counts[res];
-            resource_mgr.allocated[res][task_id % MAX_TASKS] = 0;
-        }
-    }
-    pthread_mutex_unlock(&resource_mgr.lock);
-}
-
-/* ------------------------------------------------------------------ */
-/*  Producer thread                                                     */
+/*  Producer thread                                                   */
 /* ------------------------------------------------------------------ */
 void *producer(void *arg) {
     (void)arg;
@@ -117,31 +58,42 @@ void *producer(void *arg) {
 
     while (!force_shutdown) {
         pthread_mutex_lock(&task_count_lock);
-        if (task_count >= MAX_TASKS) {
+        if (task_count + completed_count + aborted_count >= MAX_TASKS) {
             producer_finished = 1;
             pthread_mutex_unlock(&task_count_lock);
-            print_status("Producer finished (MAX_TASKS reached)");
+            print_status("Producer finished (MAX_TASKS generated)");
             break;
         }
         task_count++;
         pthread_mutex_unlock(&task_count_lock);
 
         task_t *task = malloc(sizeof(task_t));
-        if (!task) continue;
+        if (!task) {
+            pthread_mutex_lock(&task_count_lock);
+            task_count--;
+            pthread_mutex_unlock(&task_count_lock);
+            continue;
+        }
 
         task->id             = id++;
         task->priority       = rand() % 3;
         task->duration       = (rand() % 3) + 1;
-        task->resource_count = rand() % 2 + 1;
+        task->resource_count = (rand() % 2) + 1;
         task->resources      = malloc(sizeof(int) * task->resource_count);
-        if (!task->resources) { free(task); continue; }
+        if (!task->resources) {
+            free(task);
+            pthread_mutex_lock(&task_count_lock);
+            task_count--;
+            pthread_mutex_unlock(&task_count_lock);
+            continue;
+        }
 
         for (int i = 0; i < task->resource_count; i++)
             task->resources[i] = rand() % NUM_RESOURCES;
         task->next = NULL;
 
-        printf("[Producer] Task %d  priority=%d  resources=%d\n",
-               task->id, task->priority, task->resource_count);
+        printf("[Producer] Task %d (priority: %d, duration: %ds, resources: %d)\n",
+               task->id, task->priority, task->duration, task->resource_count);
 
         switch (task->priority) {
             case HIGH:   enqueue(&high_priority,   task); break;
@@ -154,7 +106,7 @@ void *producer(void *arg) {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Consumer threads                                                    */
+/*  Consumer threads                                                  */
 /* ------------------------------------------------------------------ */
 void *consumer(void *arg) {
     (void)arg;
@@ -167,21 +119,20 @@ void *consumer(void *arg) {
         }
         pthread_mutex_unlock(&task_count_lock);
 
-        /* Pick highest-priority available task */
+        /* Dequeue in strict priority order: HIGH → MEDIUM → LOW */
         task_t *task = NULL;
         if (!is_empty(&high_priority))        task = dequeue(&high_priority);
         else if (!is_empty(&medium_priority)) task = dequeue(&medium_priority);
         else if (!is_empty(&low_priority))    task = dequeue(&low_priority);
 
         if (task) {
-            if (can_acquire_resources(task->resources, task->resource_count)) {
-                acquire_resources(task->resources, task->resource_count, task->id);
-
-                printf("[Consumer] Processing Task %d  priority=%d  duration=%ds\n",
+            /* Atomic acquisition eliminates TOCTOU race conditions */
+            if (try_acquire_resources(&resource_mgr, task->resources, task->resource_count, task->id)) {
+                printf("[Consumer] Processing Task %d (priority: %d, duration: %ds)\n",
                        task->id, task->priority, task->duration);
                 sleep(task->duration);
 
-                release_resources(task->resources, task->resource_count, task->id);
+                release_resources(&resource_mgr, task->resources, task->resource_count, task->id);
                 printf("[Consumer] Completed Task %d\n", task->id);
 
                 free(task->resources);
@@ -189,20 +140,21 @@ void *consumer(void *arg) {
 
                 pthread_mutex_lock(&task_count_lock);
                 task_count--;
+                completed_count++;
                 pthread_mutex_unlock(&task_count_lock);
             } else {
-                printf("[Consumer] Task %d waiting for resources\n", task->id);
+                printf("[Consumer] Task %d waiting for resources (moved to waiting queue)\n", task->id);
                 enqueue(&waiting_queue, task);
             }
         } else {
-            sleep(1);
+            usleep(100000); /* 100ms idle poll */
         }
     }
     return NULL;
 }
 
 /* ------------------------------------------------------------------ */
-/*  Waiting-queue monitor thread                                        */
+/*  Waiting-queue monitor thread                                      */
 /* ------------------------------------------------------------------ */
 void *check_waiting_queue(void *arg) {
     (void)arg;
@@ -211,14 +163,14 @@ void *check_waiting_queue(void *arg) {
 
     while (!force_shutdown) {
 
-        /* --- timeout guard ----------------------------------------- */
+        /* --- 1. Watchdog timeout guard ----------------------------- */
         if (time(NULL) - start_time > TIMEOUT_SECONDS) {
-            printf("[Monitor] Timeout reached — forcing shutdown\n");
+            printf("[Monitor] Timeout reached — initiating graceful shutdown\n");
             force_shutdown = 1;
             break;
         }
 
-        /* --- completion check --------------------------------------- */
+        /* --- 2. Check global completion status ---------------------- */
         pthread_mutex_lock(&task_count_lock);
         if (producer_finished && task_count == 0
                 && is_empty(&high_priority) && is_empty(&medium_priority)
@@ -229,58 +181,59 @@ void *check_waiting_queue(void *arg) {
         }
         pthread_mutex_unlock(&task_count_lock);
 
-        /* --- deadlock detection (wait-for graph DFS) ---------------- */
+        /* --- 3. Deadlock detection via Wait-For Graph (WFG) DFS ----- */
         if (detect_deadlock(&resource_mgr, &waiting_queue)) {
-            printf("[Monitor] Deadlock detected (circular wait confirmed)! Resolving...\n");
-            task_t *task = dequeue(&waiting_queue);
-            if (task) {
-                printf("[Monitor] Aborting Task %d to break deadlock\n", task->id);
+            printf("[Monitor] Circular wait deadlock detected! Resolving...\n");
+            task_t *victim = dequeue(&waiting_queue);
+            if (victim) {
+                printf("[Monitor] Aborted Task %d to break deadlock cycle\n", victim->id);
                 pthread_mutex_lock(&task_count_lock);
                 task_count--;
+                aborted_count++;
                 pthread_mutex_unlock(&task_count_lock);
-                free(task->resources);
-                free(task);
+
+                /* If victim held any partial resources, release them */
+                release_resources(&resource_mgr, victim->resources, victim->resource_count, victim->id);
+                free(victim->resources);
+                free(victim);
             }
         }
 
-        /* --- aging check every AGING_CHECK_INTERVAL seconds --------- */
-        if (time(NULL) - last_aging_check > AGING_CHECK_INTERVAL) {
-            /*
-             * FIX (aging requeue): check_aging() now physically removes
-             * aged tasks from their current queue and re-enqueues them
-             * into the correct priority queue, rather than just updating
-             * the priority field in place.
-             */
+        /* --- 4. Aging scan across all active priority queues -------- */
+        if (time(NULL) - last_aging_check >= AGING_CHECK_INTERVAL) {
             check_aging(&waiting_queue,   &high_priority, &medium_priority, &low_priority);
             check_aging(&low_priority,    &high_priority, &medium_priority, &low_priority);
             check_aging(&medium_priority, &high_priority, &medium_priority, &low_priority);
-            /* high_priority: tasks already at max; no-op but harmless */
-            check_aging(&high_priority,   &high_priority, &medium_priority, &low_priority);
             last_aging_check = time(NULL);
         }
 
-        /* --- retry waiting tasks ------------------------------------ */
-        if (!is_empty(&waiting_queue)) {
+        /* --- 5. Scan and requeue newly satisfiable waiting tasks --- */
+        int wcount = queue_size(&waiting_queue);
+        for (int i = 0; i < wcount; i++) {
             task_t *task = dequeue(&waiting_queue);
-            if (task && can_acquire_resources(task->resources, task->resource_count)) {
+            if (!task) break;
+
+            if (try_acquire_resources(&resource_mgr, task->resources, task->resource_count, task->id)) {
+                /* Resources are free: release reservation and promote back to priority queue */
+                release_resources(&resource_mgr, task->resources, task->resource_count, task->id);
                 printf("[Monitor] Moving Task %d back to priority queue\n", task->id);
                 switch (task->priority) {
                     case HIGH:   enqueue(&high_priority,   task); break;
                     case MEDIUM: enqueue(&medium_priority, task); break;
                     default:     enqueue(&low_priority,    task); break;
                 }
-            } else if (task) {
+            } else {
                 enqueue(&waiting_queue, task);
             }
         }
 
-        sleep(1);
+        usleep(500000); /* Check waiting queue every 500ms */
     }
     return NULL;
 }
 
 /* ------------------------------------------------------------------ */
-/*  main                                                                */
+/*  main                                                              */
 /* ------------------------------------------------------------------ */
 int main(void) {
     srand((unsigned)time(NULL));
@@ -293,30 +246,24 @@ int main(void) {
     init_resource_manager(&resource_mgr);
 
     /*
-     * Set initial resource capacities (counts[] and max_counts[] both set).
-     *   Resource A: 2 instances
-     *   Resource B: 3 instances
-     *   Resource C: 1 instance
+     * Initial resource capacities:
+     *   Resource A (0): 2 instances
+     *   Resource B (1): 3 instances
+     *   Resource C (2): 1 instance
      */
-    pthread_mutex_lock(&resource_mgr.lock);
-    resource_mgr.counts[0] = resource_mgr.max_counts[0] = 2;
-    resource_mgr.counts[1] = resource_mgr.max_counts[1] = 3;
-    resource_mgr.counts[2] = resource_mgr.max_counts[2] = 1;
-    pthread_mutex_unlock(&resource_mgr.lock);
+    set_resource_count(&resource_mgr, RESOURCE_A, 2);
+    set_resource_count(&resource_mgr, RESOURCE_B, 3);
+    set_resource_count(&resource_mgr, RESOURCE_C, 1);
 
-    printf("=== Task Scheduler started ===\n");
-    printf("Resources: A=%d  B=%d  C=%d\n",
+    printf("=== Dual-Layer Task Scheduler: User-Space Engine ===\n");
+    printf("Configured resources: A=%d  B=%d  C=%d\n",
            resource_mgr.max_counts[0],
            resource_mgr.max_counts[1],
            resource_mgr.max_counts[2]);
 
-    /*
-     * Demonstrate runtime resource reconfiguration (Fix 3):
-     * Temporarily expand Resource C to 2 instances before the run starts.
-     */
+    /* Demonstrate runtime reconfiguration */
     set_resource_count(&resource_mgr, RESOURCE_C, 2);
 
-    /* Create threads */
     pthread_t prod_thread, waiting_thread;
     pthread_t cons_threads[NUM_CONSUMERS];
 
@@ -325,7 +272,6 @@ int main(void) {
     for (int i = 0; i < NUM_CONSUMERS; i++)
         pthread_create(&cons_threads[i], NULL, consumer, NULL);
 
-    /* Join in dependency order: producer → consumers → monitor */
     pthread_join(prod_thread, NULL);
     printf("[Main] Producer thread completed\n");
 
@@ -337,13 +283,15 @@ int main(void) {
     pthread_join(waiting_thread, NULL);
     printf("[Main] Waiting-queue monitor completed\n");
 
-    /* Cleanup */
+    /* Cleanup all resources and queues */
     destroy_queue(&high_priority);
     destroy_queue(&medium_priority);
     destroy_queue(&low_priority);
     destroy_queue(&waiting_queue);
     pthread_mutex_destroy(&resource_mgr.lock);
 
-    printf("\nAll tasks completed. System exiting normally.\n");
+    printf("\nExecution Summary: Completed=%d, Aborted=%d, Total Accounted=%d\n",
+           completed_count, aborted_count, completed_count + aborted_count);
+    printf("All tasks completed cleanly. System exiting normally.\n");
     return 0;
 }

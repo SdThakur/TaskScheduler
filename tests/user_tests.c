@@ -3,123 +3,219 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <time.h>
+#include <assert.h>
 #include "../user_space/queue.h"
 
-#define NUM_TESTS 5
-#define NUM_RESOURCES 3
+#define NUM_TEST_TASKS 20
 
-void test_queue_operations() {
-    printf("=== Testing Basic Queue Operations ===\n");
+/* ================================================================== */
+/*  Test 1: Queue operations & FIFO Ordering                          */
+/* ================================================================== */
+static void test_queue_operations(void) {
+    printf("=== Test 1: Queue Operations & FIFO Ordering ===\n");
     queue_t q;
     init_queue(&q);
+    assert(is_empty(&q) == 1);
+    assert(queue_size(&q) == 0);
 
-    // Test 1: Enqueue and dequeue single task
-    task_t *task1 = malloc(sizeof(task_t));
-    task1->id = 1;
-    task1->priority = HIGH;
-    task1->duration = 1;
-    task1->resource_count = 2;
-    task1->resources = malloc(2 * sizeof(int));
-    task1->resources[0] = 0;
-    task1->resources[1] = 1;
-
-    enqueue(&q, task1);
-    printf("Enqueued task %d\n", task1->id);
-
-    task_t *dequeued = dequeue(&q);
-    printf("Dequeued task %d\n", dequeued->id);
-    free(dequeued->resources);
-    free(dequeued);
-
-    // Test 2: Multiple tasks
-    for (int i = 2; i <= 5; i++) {
-        task_t *task = malloc(sizeof(task_t));
-        task->id = i;
-        task->priority = i % 3; // Vary priorities
-        task->duration = rand() % 3 + 1;
-        task->resource_count = rand() % 2 + 1;
-        task->resources = malloc(task->resource_count * sizeof(int));
-        for (int j = 0; j < task->resource_count; j++) {
-            task->resources[j] = rand() % NUM_RESOURCES;
-        }
-        enqueue(&q, task);
-        printf("Enqueued task %d with priority %d\n", task->id, task->priority);
+    for (int i = 1; i <= 5; i++) {
+        task_t *t = malloc(sizeof(task_t));
+        t->id = i;
+        t->priority = HIGH;
+        t->duration = 1;
+        t->resource_count = 1;
+        t->resources = malloc(sizeof(int));
+        t->resources[0] = 0;
+        t->next = NULL;
+        enqueue(&q, t);
     }
 
-    // Test 3: Dequeue all
-    while (!is_empty(&q)) {
-        task_t *task = dequeue(&q);
-        printf("Dequeued task %d with priority %d\n", task->id, task->priority);
-        free(task->resources);
-        free(task);
+    assert(queue_size(&q) == 5);
+    assert(is_empty(&q) == 0);
+
+    /* Verify strict FIFO retrieval */
+    for (int i = 1; i <= 5; i++) {
+        task_t *dequeued = dequeue(&q);
+        assert(dequeued != NULL);
+        assert(dequeued->id == i);
+        free(dequeued->resources);
+        free(dequeued);
     }
 
+    assert(is_empty(&q) == 1);
+    assert(dequeue(&q) == NULL); /* Empty queue returns NULL immediately */
     destroy_queue(&q);
-    printf("Queue tests completed successfully!\n\n");
+    printf("  PASS: Enqueue/dequeue and FIFO ordering verified.\n\n");
 }
 
-void *producer_thread(void *arg) {
-    queue_t *queue = (queue_t *)arg;
-    for (int i = 0; i < NUM_TESTS; i++) {
-        task_t *task = malloc(sizeof(task_t));
-        task->id = 100 + i;
-        task->priority = rand() % 3;
-        task->duration = rand() % 3 + 1;
-        task->resource_count = rand() % 2 + 1;
-        task->resources = malloc(task->resource_count * sizeof(int));
-        for (int j = 0; j < task->resource_count; j++) {
-            task->resources[j] = rand() % NUM_RESOURCES;
-        }
-        
-        enqueue(queue, task);
-        printf("Producer: Enqueued task %d (priority: %d)\n", task->id, task->priority);
-        sleep(1);
+/* ================================================================== */
+/*  Test 2: Atomic Resource Manager & TOCTOU-Free Acquisition         */
+/* ================================================================== */
+static void test_resource_manager(void) {
+    printf("=== Test 2: Atomic Resource Management ===\n");
+    resource_manager_t rm;
+    init_resource_manager(&rm);
+
+    set_resource_count(&rm, RESOURCE_A, 2);
+    set_resource_count(&rm, RESOURCE_B, 3);
+    set_resource_count(&rm, RESOURCE_C, 1);
+
+    int res_c[] = {RESOURCE_C};
+    int res_ab[] = {RESOURCE_A, RESOURCE_B};
+
+    /* Acquire single instance of Resource C */
+    assert(try_acquire_resources(&rm, res_c, 1, 101) == 1);
+    assert(rm.counts[RESOURCE_C] == 0);
+    assert(task_holds_resource(&rm, RESOURCE_C, 101) == 1);
+
+    /* Second acquire of Resource C must fail atomically without affecting other resources */
+    assert(try_acquire_resources(&rm, res_c, 1, 102) == 0);
+    assert(rm.counts[RESOURCE_C] == 0);
+
+    /* Acquire Resource A + B */
+    assert(try_acquire_resources(&rm, res_ab, 2, 103) == 1);
+    assert(rm.counts[RESOURCE_A] == 1);
+    assert(rm.counts[RESOURCE_B] == 2);
+
+    /* Release resources */
+    release_resources(&rm, res_c, 1, 101);
+    assert(rm.counts[RESOURCE_C] == 1);
+    assert(task_holds_resource(&rm, RESOURCE_C, 101) == 0);
+
+    release_resources(&rm, res_ab, 2, 103);
+    assert(rm.counts[RESOURCE_A] == 2);
+    assert(rm.counts[RESOURCE_B] == 3);
+
+    pthread_mutex_destroy(&rm.lock);
+    printf("  PASS: Atomic resource acquisition & release invariants verified.\n\n");
+}
+
+/* ================================================================== */
+/*  Test 3: Concurrent Producer-Consumer Thread-Safety                */
+/* ================================================================== */
+static queue_t sync_q;
+static volatile int items_consumed = 0;
+
+static void *test_producer(void *arg) {
+    (void)arg;
+    for (int i = 0; i < NUM_TEST_TASKS; i++) {
+        task_t *t = malloc(sizeof(task_t));
+        t->id = i + 1;
+        t->priority = i % 3;
+        t->duration = 1;
+        t->resource_count = 1;
+        t->resources = malloc(sizeof(int));
+        t->resources[0] = 0;
+        t->next = NULL;
+        enqueue(&sync_q, t);
+        usleep(1000);
     }
     return NULL;
 }
 
-void *consumer_thread(void *arg) {
-    queue_t *queue = (queue_t *)arg;
-    for (int i = 0; i < NUM_TESTS; i++) {
-        task_t *task = dequeue(queue);
-        if (task) {
-            printf("Consumer: Processing task %d (priority: %d, duration: %ds)\n", 
-                   task->id, task->priority, task->duration);
-            sleep(task->duration);
-            printf("Consumer: Completed task %d\n", task->id);
-            free(task->resources);
-            free(task);
+static void *test_consumer(void *arg) {
+    (void)arg;
+    while (items_consumed < NUM_TEST_TASKS) {
+        task_t *t = dequeue(&sync_q);
+        if (t) {
+            __sync_fetch_and_add(&items_consumed, 1);
+            free(t->resources);
+            free(t);
+        } else {
+            usleep(500);
         }
     }
     return NULL;
 }
 
-void test_thread_safety() {
-    printf("=== Testing Thread Safety ===\n");
-    queue_t q;
-    init_queue(&q);
+static void test_concurrency(void) {
+    printf("=== Test 3: Concurrent Thread-Safety ===\n");
+    init_queue(&sync_q);
+    items_consumed = 0;
 
-    pthread_t producer, consumer;
-    pthread_create(&producer, NULL, producer_thread, &q);
-    pthread_create(&consumer, NULL, consumer_thread, &q);
+    pthread_t prod1, prod2, cons1, cons2;
+    pthread_create(&prod1, NULL, test_producer, NULL);
+    pthread_create(&cons1, NULL, test_consumer, NULL);
+    pthread_create(&cons2, NULL, test_consumer, NULL);
 
-    pthread_join(producer, NULL);
-    pthread_join(consumer, NULL);
+    pthread_join(prod1, NULL);
+    pthread_join(cons1, NULL);
+    pthread_join(cons2, NULL);
 
-    destroy_queue(&q);
-    printf("Thread safety tests completed successfully!\n\n");
+    assert(items_consumed == NUM_TEST_TASKS);
+    assert(is_empty(&sync_q) == 1);
+    destroy_queue(&sync_q);
+    printf("  PASS: Concurrent producer/consumer safely transferred all items.\n\n");
 }
 
+/* ================================================================== */
+/*  Test 4: Deadlock Detection (Wait-For Graph DFS)                    */
+/* ================================================================== */
+static void test_deadlock_detection(void) {
+    printf("=== Test 4: Deadlock Detection (WFG DFS) ===\n");
+    resource_manager_t rm;
+    init_resource_manager(&rm);
+    queue_t wq;
+    init_queue(&wq);
 
-int main() {
-    srand(time(NULL));
-    
-    printf("Starting User-Space Scheduler Tests\n");
-    printf("==================================\n\n");
-    
+    set_resource_count(&rm, RESOURCE_A, 1);
+    set_resource_count(&rm, RESOURCE_B, 1);
+
+    /*
+     * Simulate circular wait:
+     * Task 1 holds Resource A, waits for Resource B
+     * Task 2 holds Resource B, waits for Resource A
+     */
+    int res_a[] = {RESOURCE_A};
+    int res_b[] = {RESOURCE_B};
+
+    assert(try_acquire_resources(&rm, res_a, 1, 1) == 1);
+    assert(try_acquire_resources(&rm, res_b, 1, 2) == 1);
+
+    task_t *t1 = malloc(sizeof(task_t));
+    t1->id = 1;
+    t1->priority = HIGH;
+    t1->duration = 1;
+    t1->resource_count = 1;
+    t1->resources = malloc(sizeof(int));
+    t1->resources[0] = RESOURCE_B; /* T1 needs B */
+    t1->next = NULL;
+    enqueue(&wq, t1);
+
+    task_t *t2 = malloc(sizeof(task_t));
+    t2->id = 2;
+    t2->priority = HIGH;
+    t2->duration = 1;
+    t2->resource_count = 1;
+    t2->resources = malloc(sizeof(int));
+    t2->resources[0] = RESOURCE_A; /* T2 needs A */
+    t2->next = NULL;
+    enqueue(&wq, t2);
+
+    /* Detect deadlock: T1 → T2 and T2 → T1 forms a confirmed cycle */
+    int deadlock_found = detect_deadlock(&rm, &wq);
+    assert(deadlock_found == 1);
+    printf("  PASS: Wait-For Graph DFS correctly detected circular wait cycle.\n\n");
+
+    /* Cleanup */
+    release_resources(&rm, res_a, 1, 1);
+    release_resources(&rm, res_b, 1, 2);
+    destroy_queue(&wq);
+    pthread_mutex_destroy(&rm.lock);
+}
+
+int main(void) {
+    srand((unsigned)time(NULL));
+
+    printf("=========================================\n");
+    printf("  Dual-Layer Scheduler: User Test Suite  \n");
+    printf("=========================================\n\n");
+
     test_queue_operations();
-    test_thread_safety();
-    
+    test_resource_manager();
+    test_concurrency();
+    test_deadlock_detection();
+
     printf("All user-space tests completed successfully!\n");
     return 0;
 }

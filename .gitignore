@@ -1,0 +1,25 @@
+# Build artifacts
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.order
+*.symvers
+.tmp_versions/
+
+# Binaries
+scheduler
+user_test
+stress_test
+kernel_test
+
+# Local preparation and personal notes
+project_summary*
+project_summary_prep.txt
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

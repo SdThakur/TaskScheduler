@@ -81,10 +81,13 @@ struct ioctl_set_resource_args {
 /** Start the scheduler kthread (idempotent if already running) */
 #define IOCTL_SCHEDULE      _IO  (KSCHEDULER_IOCTL_MAGIC, 2)
 
-/** Atomically acquire all requested resources for the calling process */
+/**
+ * Atomically acquire all requested resources. They belong to the open file
+ * and are released when it is closed, including when the process exits.
+ */
 #define IOCTL_ACQUIRE_RES   _IOW (KSCHEDULER_IOCTL_MAGIC, 3, struct ioctl_resource_args)
 
-/** Release previously acquired resources */
+/** Release resources acquired through the same open file */
 #define IOCTL_RELEASE_RES   _IOW (KSCHEDULER_IOCTL_MAGIC, 4, struct ioctl_resource_args)
 
 /** Change a resource's maximum instance count at runtime */

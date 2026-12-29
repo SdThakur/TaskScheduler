@@ -22,6 +22,7 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <limits.h>
+#include <signal.h>
 
 /* Shared ioctl interface — structs and command numbers */
 #include "../kernel_space/kqueue_ioctl.h"
@@ -476,6 +477,77 @@ static void test_set_resource_count(void)
 }
 
 /* ================================================================== */
+/*  Test 8 — Resources are released when their holder goes away        */
+/* ================================================================== */
+static void test_release_on_exit(void)
+{
+    printf("=== Test 8: Release on Exit ===\n");
+
+    int res_a[] = {0};
+    int res_c[] = {2};   /* Resource C has 1 instance */
+    int ready[2];
+
+    /* The parent holds A throughout; the child must not affect it */
+    if (acquire_when_free(res_a, 1) != 0 || pipe(ready) != 0) {
+        FAIL("Could not set up the test");
+        return;
+    }
+
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) {
+        FAIL("fork failed (errno=%d)", errno);
+        release_resources_ioctl(res_a, 1);
+        return;
+    }
+    if (pid == 0) {
+        /* Child: take C through its own handle, then hang without releasing */
+        struct ioctl_resource_args args = { .resources = {2}, .resource_count = 1 };
+        int child_fd = open(KSCHEDULER_DEVICE, O_RDWR);
+        char ok = child_fd >= 0 && ioctl(child_fd, IOCTL_ACQUIRE_RES, &args) == 0;
+        if (write(ready[1], &ok, 1) != 1) _exit(1);
+        for (;;) pause();
+    }
+
+    char ok = 0;
+    if (read(ready[0], &ok, 1) != 1 || !ok)
+        FAIL("Child could not acquire C");
+    if (acquire_resources_ioctl(res_c, 1) == -EAGAIN)
+        PASS("C is taken while the child holds it");
+    else
+        FAIL("C should be taken while the child holds it");
+
+    /* Releasing through this handle must not free what the child holds */
+    release_resources_ioctl(res_c, 1);
+    if (acquire_resources_ioctl(res_c, 1) == -EAGAIN)
+        PASS("Another handle cannot release the child's C");
+    else
+        FAIL("Another handle released the child's C");
+
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    close(ready[0]);
+    close(ready[1]);
+
+    if (acquire_resources_ioctl(res_c, 1) == 0) {
+        PASS("C was released when the child was killed");
+        release_resources_ioctl(res_c, 1);
+    } else {
+        FAIL("C is still taken after the child was killed");
+    }
+
+    /* The child also had a copy of our handle; its exit must not free our A */
+    set_resource_count_ioctl(0, 1);
+    if (acquire_resources_ioctl(res_a, 1) == -EAGAIN)
+        PASS("The parent still holds A");
+    else
+        FAIL("The parent lost A when the child exited");
+    release_resources_ioctl(res_a, 1);
+    set_resource_count_ioctl(0, 2);
+    printf("\n");
+}
+
+/* ================================================================== */
 /*  main                                                               */
 /* ================================================================== */
 int main(void)
@@ -494,6 +566,7 @@ int main(void)
     test_resource_exhaustion();
     test_priority_execution();
     test_set_resource_count();
+    test_release_on_exit();
 
     teardown_device();
     if (failures) {

@@ -7,6 +7,7 @@
 #include <linux/uaccess.h>
 #include <linux/module.h>
 #include <linux/version.h>
+#include <linux/idr.h>
 #include <linux/fs.h>
 #include <linux/device.h>
 #include <linux/cdev.h>
@@ -22,6 +23,12 @@ static kernel_resource_manager_t  resource_mgr;
 static int            kqueue_major;
 static struct class  *kqueue_class;
 static struct cdev    kqueue_cdev;
+
+/*
+ * Each open file gets its own holder ID, stored in file->private_data. It is
+ * negative, so it can never match a task ID, which is always positive.
+ */
+static DEFINE_IDA(kqueue_file_ids);
 
 /* ================================================================== */
 /*  Resource manager initialisation                                   */
@@ -433,7 +440,7 @@ free_task:
 }
 
 /* ================================================================== */
-/*  Resource acquire / release (Thread-safe & PID-safe)               */
+/*  Resource acquire / release (thread-safe)                          */
 /* ================================================================== */
 int acquire_resources(const int *resources, int resource_count, int task_id)
 {
@@ -504,26 +511,58 @@ void release_resources(const int *resources, int resource_count, int task_id)
     wake_up(&scheduler.task_waitq);
 }
 
+/* Free everything @holder_id still holds */
+static void release_all_resources(int holder_id)
+{
+    unsigned long flags;
+    int res, slot;
+
+    spin_lock_irqsave(&resource_mgr.lock, flags);
+
+    for (res = 0; res < NUM_RESOURCES; res++) {
+        resource_info_t *info = &resource_mgr.info[res];
+
+        for (slot = 0; slot < MAX_RESOURCE_INSTANCES; slot++) {
+            if (info->holders[slot] == holder_id)
+                info->holders[slot] = 0;
+        }
+        update_free_count(info);
+        wake_up(&resource_mgr.waitq[res]);
+    }
+
+    spin_unlock_irqrestore(&resource_mgr.lock, flags);
+    wake_up(&scheduler.task_waitq);
+}
+
 /* ================================================================== */
 /*  Character device file operations                                  */
 /* ================================================================== */
-static int kqueue_dev_open(struct inode *inode, struct file *file)
+static int file_holder_id(struct file *file)
 {
-    return 0;
+    return (int)(long)file->private_data;
 }
 
-static int kqueue_dev_release(struct inode *inode, struct file *file)
+static int kqueue_dev_open(struct inode *inode, struct file *file)
 {
+    int id = ida_alloc_min(&kqueue_file_ids, 1, GFP_KERNEL);
+
+    if (id < 0)
+        return id;
+    file->private_data = (void *)(long)-id;
     return 0;
 }
 
 /*
- * Holder ID for the calling process. Negative, so that a PID can never match
- * a task ID (always positive) and release resources held by that task.
+ * Runs when the last descriptor for this open file is closed. The kernel does
+ * that for a process that exits or is killed, so nothing it held is leaked.
  */
-static int process_holder_id(void)
+static int kqueue_dev_release(struct inode *inode, struct file *file)
 {
-    return -current->pid;
+    int holder_id = file_holder_id(file);
+
+    release_all_resources(holder_id);
+    ida_free(&kqueue_file_ids, -holder_id);
+    return 0;
 }
 
 /* Copy resource arguments from user space and check the array length */
@@ -571,7 +610,7 @@ static long kqueue_ioctl(struct file *file,
         if (ret)
             return ret;
         return acquire_resources(args.resources, args.resource_count,
-                                 process_holder_id());
+                                 file_holder_id(file));
     }
 
     case IOCTL_RELEASE_RES: {
@@ -581,7 +620,7 @@ static long kqueue_ioctl(struct file *file,
         if (ret)
             return ret;
         release_resources(args.resources, args.resource_count,
-                          process_holder_id());
+                          file_holder_id(file));
         return 0;
     }
 

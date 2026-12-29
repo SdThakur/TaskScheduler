@@ -269,6 +269,7 @@ cd tests
 | `test_resource_exhaustion` | Third acquire of a 2-instance resource correctly returns `EAGAIN` |
 | `test_priority_execution` | Tasks added out-of-order execute in HIGH → MEDIUM → LOW sequence (read back from `/dev/kmsg`) |
 | `test_set_resource_count` | Dynamic runtime capacity expansion and shrinking under spinlock |
+| `test_release_on_exit` | Killing a process releases what it held, and nothing held by others |
 
 ---
 
@@ -301,7 +302,7 @@ Starts the scheduler kthread if not already running.
 
 ### `acquire_resources(resources[], resource_count)`
 
-Atomically acquires all requested resources for the calling process.
+Atomically acquires all requested resources. They belong to the open `/dev/kscheduler` handle they were requested through, and are released automatically when it is closed, including when the process exits or is killed. A handle shared with a child process, for example after `fork()`, stays open until both have closed it.
 
 **Returns:** `0` on success · `-EAGAIN` if resources unavailable · `-EINVAL` for invalid input
 
@@ -311,7 +312,7 @@ Atomically acquires all requested resources for the calling process.
 
 Releases previously acquired resources back to the pool.
 
-**Returns:** `0` on success (no-op if resources were not held by caller) · `-EINVAL` for an invalid `resource_count`
+**Returns:** `0` on success (no-op if resources were not acquired through the same handle) · `-EINVAL` for an invalid `resource_count`
 
 ---
 

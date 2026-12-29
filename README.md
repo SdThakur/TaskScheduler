@@ -223,6 +223,7 @@ Covers:
 - Atomic resource manager (all-or-nothing acquisition, invariant validation)
 - Multi-threaded producer-consumer concurrency
 - Deadlock detection verification via Wait-For Graph (WFG) DFS
+- Duplicate resource requests (one task asking for the same resource more than once)
 
 ### 2. High-Throughput Stress Test (`./stress_test`)
 Simulates heavy concurrent multi-client load across High, Medium, and Low priority tiers:

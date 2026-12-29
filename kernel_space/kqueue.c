@@ -426,6 +426,7 @@ free_task:
 int acquire_resources(const int *resources, int resource_count, int task_id)
 {
     unsigned long flags;
+    int needed[NUM_RESOURCES] = {0};
     int i, slot, success = 1;
 
     spin_lock_irqsave(&resource_mgr.lock, flags);
@@ -436,14 +437,19 @@ int acquire_resources(const int *resources, int resource_count, int task_id)
         return -EINVAL;
     }
 
-    /* Phase 1: All-or-nothing availability check */
+    /* A task may list the same resource more than once, so total the demand per type */
     for (i = 0; i < resource_count; i++) {
         int res = resources[i];
         if (res < 0 || res >= NUM_RESOURCES) {
             spin_unlock_irqrestore(&resource_mgr.lock, flags);
             return -EINVAL;
         }
-        if (resource_mgr.info[res].count <= 0) {
+        needed[res]++;
+    }
+
+    /* Phase 1: All-or-nothing availability check against the total demand */
+    for (i = 0; i < NUM_RESOURCES; i++) {
+        if (resource_mgr.info[i].count < needed[i]) {
             success = 0;
             break;
         }

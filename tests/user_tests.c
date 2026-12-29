@@ -204,6 +204,45 @@ static void test_deadlock_detection(void) {
     pthread_mutex_destroy(&rm.lock);
 }
 
+/* ================================================================== */
+/*  Test 5: Same Resource Requested Twice by One Task                 */
+/* ================================================================== */
+static void test_duplicate_resource_request(void) {
+    printf("=== Test 5: Duplicate Resource Requests ===\n");
+    resource_manager_t rm;
+    init_resource_manager(&rm);
+
+    set_resource_count(&rm, RESOURCE_A, 2);
+    set_resource_count(&rm, RESOURCE_C, 1);
+
+    int res_cc[]  = {RESOURCE_C, RESOURCE_C};
+    int res_aa[]  = {RESOURCE_A, RESOURCE_A};
+    int res_aca[] = {RESOURCE_A, RESOURCE_C, RESOURCE_A};
+    int res_a[]   = {RESOURCE_A};
+
+    /* Two instances of C requested, one exists: must fail and take nothing */
+    assert(try_acquire_resources(&rm, res_cc, 2, 201) == 0);
+    assert(rm.counts[RESOURCE_C] == 1);
+    assert(task_holds_resource(&rm, RESOURCE_C, 201) == 0);
+
+    /* Two instances of A requested, two exist: takes both, returns both */
+    assert(try_acquire_resources(&rm, res_aa, 2, 202) == 1);
+    assert(rm.counts[RESOURCE_A] == 0);
+    release_resources(&rm, res_aa, 2, 202);
+    assert(rm.counts[RESOURCE_A] == 2);
+    assert(task_holds_resource(&rm, RESOURCE_A, 202) == 0);
+
+    /* Non-adjacent duplicates with one A already taken: must fail and take nothing */
+    assert(try_acquire_resources(&rm, res_a, 1, 203) == 1);
+    assert(try_acquire_resources(&rm, res_aca, 3, 204) == 0);
+    assert(rm.counts[RESOURCE_A] == 1);
+    assert(rm.counts[RESOURCE_C] == 1);
+    release_resources(&rm, res_a, 1, 203);
+
+    pthread_mutex_destroy(&rm.lock);
+    printf("  PASS: Duplicate requests are counted in full and never over-allocate.\n\n");
+}
+
 int main(void) {
     srand((unsigned)time(NULL));
 
@@ -215,6 +254,7 @@ int main(void) {
     test_resource_manager();
     test_concurrency();
     test_deadlock_detection();
+    test_duplicate_resource_request();
 
     printf("All user-space tests completed successfully!\n");
     return 0;

@@ -134,12 +134,19 @@ int set_resource_count(resource_manager_t *rm, int resource_id, int new_count) {
 int try_acquire_resources(resource_manager_t *rm, const int *resources, int count, int task_id) {
     if (!rm || !resources || count <= 0) return 0;
 
-    pthread_mutex_lock(&rm->lock);
-
-    /* Phase 1: All-or-nothing availability check */
+    /* A task may list the same resource more than once, so total the demand per type */
+    int needed[NUM_RESOURCES] = {0};
     for (int i = 0; i < count; i++) {
         int res = resources[i];
-        if (res < 0 || res >= NUM_RESOURCES || rm->counts[res] <= 0) {
+        if (res < 0 || res >= NUM_RESOURCES) return 0;
+        needed[res]++;
+    }
+
+    pthread_mutex_lock(&rm->lock);
+
+    /* Phase 1: All-or-nothing availability check against the total demand */
+    for (int res = 0; res < NUM_RESOURCES; res++) {
+        if (rm->counts[res] < needed[res]) {
             pthread_mutex_unlock(&rm->lock);
             return 0; /* Unavailable — acquire none */
         }

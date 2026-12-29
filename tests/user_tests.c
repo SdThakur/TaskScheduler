@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <assert.h>
 #include "../user_space/queue.h"
@@ -94,7 +95,7 @@ static void test_resource_manager(void) {
 /*  Test 3: Concurrent Producer-Consumer Thread-Safety                */
 /* ================================================================== */
 static queue_t sync_q;
-static volatile int items_consumed = 0;
+static atomic_int items_consumed = 0;
 
 static void *test_producer(void *arg) {
     (void)arg;
@@ -118,7 +119,7 @@ static void *test_consumer(void *arg) {
     while (items_consumed < NUM_TEST_TASKS) {
         task_t *t = dequeue(&sync_q);
         if (t) {
-            __sync_fetch_and_add(&items_consumed, 1);
+            atomic_fetch_add(&items_consumed, 1);
             free(t->resources);
             free(t);
         } else {

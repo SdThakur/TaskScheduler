@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <assert.h>
 #include <sys/time.h>
@@ -28,10 +29,10 @@ static queue_t high_q, med_q, low_q, wait_q;
 static resource_manager_t res_mgr;
 
 /* Atomic metrics and tracking */
-static volatile int tasks_produced  = 0;
-static volatile int tasks_completed = 0;
-static volatile int tasks_aborted   = 0;
-static volatile int stop_workers    = 0;
+static atomic_int tasks_produced  = 0;
+static atomic_int tasks_completed = 0;
+static atomic_int tasks_aborted   = 0;
+static atomic_int stop_workers    = 0;
 
 static pthread_mutex_t count_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -55,7 +56,7 @@ static void *producer_worker(void *arg) {
         task_t *t = malloc(sizeof(task_t));
         assert(t != NULL);
 
-        int current_id = __sync_add_and_fetch(&tasks_produced, 1);
+        int current_id = atomic_fetch_add(&tasks_produced, 1) + 1;
         t->id = current_id;
         t->priority = (priority_t)(rand() % 3);
         t->duration = (rand() % 500) + 100; /* 100 - 600 microseconds */
@@ -105,7 +106,7 @@ static void *consumer_worker(void *arg) {
                 release_resources(&res_mgr, task->resources, task->resource_count, task->id);
                 assert_resource_invariants();
 
-                __sync_fetch_and_add(&tasks_completed, 1);
+                atomic_fetch_add(&tasks_completed, 1);
                 free(task->resources);
                 free(task);
             } else {
@@ -149,7 +150,7 @@ static void *monitor_worker(void *arg) {
         if (detect_deadlock(&res_mgr, &wait_q)) {
             task_t *victim = dequeue(&wait_q);
             if (victim) {
-                __sync_fetch_and_add(&tasks_aborted, 1);
+                atomic_fetch_add(&tasks_aborted, 1);
                 release_resources(&res_mgr, victim->resources, victim->resource_count, victim->id);
                 free(victim->resources);
                 free(victim);

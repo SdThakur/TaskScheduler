@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <limits.h>
 
 /* Shared ioctl interface — structs and command numbers */
 #include "../kernel_space/kqueue_ioctl.h"
@@ -126,7 +127,21 @@ static long set_resource_count_ioctl(int resource_id, int new_count)
 /*  Test helpers                                                        */
 /* ------------------------------------------------------------------ */
 #define PASS(fmt, ...) printf("  PASS: " fmt "\n", ##__VA_ARGS__)
-#define FAIL(fmt, ...) printf("  FAIL: " fmt "\n", ##__VA_ARGS__)
+#define FAIL(fmt, ...) \
+    do { failures++; printf("  FAIL: " fmt "\n", ##__VA_ARGS__); } while (0)
+
+static int failures = 0;   /* main() exits non-zero if any check failed */
+
+/* Acquire, retrying for up to 15 s while tasks from earlier tests finish */
+static long acquire_when_free(const int *resources, int resource_count)
+{
+    long ret = -EAGAIN;
+    for (int i = 0; i < 1500 && ret == -EAGAIN; i++) {
+        ret = acquire_resources_ioctl(resources, resource_count);
+        if (ret == -EAGAIN) usleep(10000);
+    }
+    return ret;
+}
 
 /* ================================================================== */
 /*  Test 1 — System call interface via ioctl                           */
@@ -153,7 +168,7 @@ static void test_system_calls(void)
     else           FAIL("Add LOW task failed (errno=%d)", errno);
 
     /* Acquire and release resource A+B */
-    if (acquire_resources_ioctl(res_ab, 2) == 0) {
+    if (acquire_when_free(res_ab, 2) == 0) {
         PASS("Acquired resources A and B");
         release_resources_ioctl(res_ab, 2);
         printf("  INFO: Released resources A and B\n");
@@ -206,6 +221,18 @@ static void test_invalid_inputs(void)
     else
         FAIL("Expected EINVAL for resource ID %d (got %ld)", IOCTL_NUM_RESOURCES, ret);
 
+    /* Acquire and release must reject lengths that do not fit the array */
+    int bad_counts[] = {0, -1, IOCTL_NUM_RESOURCES + 1, INT_MAX};
+    for (int i = 0; i < 4; i++) {
+        long acq = acquire_resources_ioctl(valid_res, bad_counts[i]);
+        long rel = release_resources_ioctl(valid_res, bad_counts[i]);
+        if (acq == -EINVAL && rel == -EINVAL)
+            PASS("Acquire/release rejected resource_count=%d (EINVAL)", bad_counts[i]);
+        else
+            FAIL("Expected EINVAL for resource_count=%d (acquire %ld, release %ld)",
+                 bad_counts[i], acq, rel);
+    }
+
     printf("\n");
 }
 
@@ -216,6 +243,7 @@ static void test_concurrent_access(void)
 {
     printf("=== Test 3: Concurrent Access ===\n");
 
+    fflush(stdout);   /* so the child does not print buffered output again */
     pid_t pid = fork();
     if (pid == 0) {
         /* Child: open its own file descriptor */
@@ -241,7 +269,10 @@ static void test_concurrent_access(void)
         long ret = add_task_ioctl(MEDIUM, 1500, res, 1);
         if (ret > 0) PASS("Parent added MEDIUM task (ID=%ld)", ret);
         else         FAIL("Parent failed (errno=%d)", errno);
-        wait(NULL);
+        int status = 0;
+        wait(&status);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            FAIL("Child process failed");
     } else {
         perror("fork");
     }
@@ -268,11 +299,11 @@ static void test_deadlock_scenario(void)
     printf("  INFO: Tasks %ld (needs A) and %ld (needs B) created\n", t1, t2);
 
     /* Force a deadlock: acquire A here; task t1 can't run */
-    if (acquire_resources_ioctl(res_a, 1) != 0) {
+    if (acquire_when_free(res_a, 1) != 0) {
         FAIL("Could not acquire A to set up deadlock");
         return;
     }
-    if (acquire_resources_ioctl(res_b, 1) != 0) {
+    if (acquire_when_free(res_b, 1) != 0) {
         FAIL("Could not acquire B to set up deadlock");
         release_resources_ioctl(res_a, 1);
         return;
@@ -299,12 +330,12 @@ static void test_resource_exhaustion(void)
     int res_a[] = {0};   /* Resource A has 2 instances */
 
     /* First two acquires should succeed */
-    if (acquire_resources_ioctl(res_a, 1) == 0)
+    if (acquire_when_free(res_a, 1) == 0)
         PASS("Acquired A (1/2)");
     else
         FAIL("Failed first acquire of A (errno=%d)", errno);
 
-    if (acquire_resources_ioctl(res_a, 1) == 0)
+    if (acquire_when_free(res_a, 1) == 0)
         PASS("Acquired A (2/2)");
     else
         FAIL("Failed second acquire of A (errno=%d)", errno);
@@ -329,17 +360,57 @@ static void test_priority_execution(void)
     printf("=== Test 6: Priority Execution Order ===\n");
 
     int res[] = {0};
-    add_task_ioctl(LOW,    1000, res, 1);
-    add_task_ioctl(HIGH,   1000, res, 1);
-    add_task_ioctl(MEDIUM, 1000, res, 1);
 
-    long ret = schedule_ioctl();
-    if (ret == 0) {
-        PASS("Scheduler started — check dmesg for execution order");
-        printf("  INFO: Expected order: HIGH → MEDIUM → LOW\n");
-    } else {
-        FAIL("Scheduler failed (errno=%d)", errno);
+    /* The kernel log shows the order in which the scheduler starts tasks */
+    int log_fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+    if (log_fd < 0) {
+        FAIL("Cannot read /dev/kmsg (errno=%d); run as root", errno);
+        return;
     }
+    lseek(log_fd, 0, SEEK_END);
+
+    /* One instance of A, held here, so the tasks queue up and run one by one */
+    if (set_resource_count_ioctl(0, 1) != 0 || acquire_when_free(res, 1) != 0) {
+        FAIL("Could not hold A to set up the queue");
+        set_resource_count_ioctl(0, 2);
+        close(log_fd);
+        return;
+    }
+
+    long low    = add_task_ioctl(LOW,    100, res, 1);
+    long high   = add_task_ioctl(HIGH,   100, res, 1);
+    long medium = add_task_ioctl(MEDIUM, 100, res, 1);
+    usleep(200000);   /* let the scheduler see all three before A is free */
+    release_resources_ioctl(res, 1);
+
+    /* Collect the start order of our three tasks. Longer tasks left over from
+     * earlier tests may use A first, so allow up to 15 s. */
+    long order[3] = {0};
+    int started = 0;
+    for (int i = 0; i < 1500 && started < 3; i++) {
+        char line[1024];
+        ssize_t len;
+        while (started < 3 && (len = read(log_fd, line, sizeof(line) - 1)) > 0) {
+            line[len] = '\0';
+            char *msg = strstr(line, "Executing task ");
+            long id = msg ? atol(msg + strlen("Executing task ")) : 0;
+            if (id > 0 && (id == low || id == high || id == medium))
+                order[started++] = id;
+        }
+        usleep(10000);
+    }
+    close(log_fd);
+
+    if (started == 3 && order[0] == high && order[1] == medium && order[2] == low)
+        PASS("Ran HIGH → MEDIUM → LOW although LOW was added first");
+    else
+        FAIL("Wrong order: %ld, %ld, %ld (expected %ld, %ld, %ld)",
+             order[0], order[1], order[2], high, medium, low);
+
+    /* Restore original capacity once A is free again */
+    if (acquire_when_free(res, 1) == 0)
+        release_resources_ioctl(res, 1);
+    set_resource_count_ioctl(0, 2);
     printf("\n");
 }
 
@@ -353,7 +424,7 @@ static void test_set_resource_count(void)
     int res_c[] = {2};   /* Resource C starts at 1 instance */
 
     /* Should fail on second acquire (only 1 instance) */
-    if (acquire_resources_ioctl(res_c, 1) == 0) {
+    if (acquire_when_free(res_c, 1) == 0) {
         PASS("Acquired C (1/1)");
     } else {
         FAIL("Unexpected failure acquiring C");
@@ -365,6 +436,16 @@ static void test_set_resource_count(void)
         PASS("Correctly rejected second C acquire (EAGAIN)");
     else
         FAIL("Expected EAGAIN on second acquire");
+
+    /* One request for C twice needs two instances, so it must fail as well */
+    int res_cc[] = {2, 2};
+    release_resources_ioctl(res_c, 1);
+    if (acquire_resources_ioctl(res_cc, 2) == -EAGAIN)
+        PASS("Correctly rejected a request for C twice (EAGAIN)");
+    else
+        FAIL("Expected EAGAIN when requesting C twice with one instance");
+    if (acquire_when_free(res_c, 1) != 0)
+        FAIL("C was not left free after the rejected request");
 
     /* Expand Resource C to 2 instances at runtime */
     long ret = set_resource_count_ioctl(2, 2);
@@ -379,11 +460,18 @@ static void test_set_resource_count(void)
     else
         FAIL("Second C acquire still failing after reconfiguration (errno=%d)", errno);
 
-    /* Cleanup */
-    release_resources_ioctl(res_c, 1);
-    release_resources_ioctl(res_c, 1);
-    /* Restore original capacity */
+    /* Shrink back to 1 while both are held: C is free only after both releases */
     set_resource_count_ioctl(2, 1);
+    release_resources_ioctl(res_c, 1);
+    long after_one = acquire_resources_ioctl(res_c, 1);
+    release_resources_ioctl(res_c, 1);
+    long after_both = acquire_resources_ioctl(res_c, 1);
+    if (after_one == -EAGAIN && after_both == 0)
+        PASS("Shrinking C while in use kept the count correct");
+    else
+        FAIL("Wrong count after shrinking C (acquire returned %ld, then %ld)",
+             after_one, after_both);
+    release_resources_ioctl(res_c, 1);
     printf("\n");
 }
 
@@ -408,6 +496,10 @@ int main(void)
     test_set_resource_count();
 
     teardown_device();
-    printf("All kernel-space tests completed.\n");
+    if (failures) {
+        printf("%d kernel-space check(s) FAILED.\n", failures);
+        return 1;
+    }
+    printf("All kernel-space tests passed.\n");
     return 0;
 }

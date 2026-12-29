@@ -280,11 +280,11 @@ static void test_concurrent_access(void)
 }
 
 /* ================================================================== */
-/*  Test 4 — Deadlock scenario                                         */
+/*  Test 4 — Tasks competing with a process for A and B                */
 /* ================================================================== */
-static void test_deadlock_scenario(void)
+static void test_resource_contention(void)
 {
-    printf("=== Test 4: Deadlock Detection ===\n");
+    printf("=== Test 4: Contention for A and B ===\n");
 
     int res_a[] = {0};
     int res_b[] = {1};
@@ -293,26 +293,26 @@ static void test_deadlock_scenario(void)
     long t2 = add_task_ioctl(HIGH, 2000, res_b, 1);
 
     if (t1 < 0 || t2 < 0) {
-        FAIL("Could not set up deadlock tasks");
+        FAIL("Could not add the competing tasks");
         return;
     }
     printf("  INFO: Tasks %ld (needs A) and %ld (needs B) created\n", t1, t2);
 
-    /* Force a deadlock: acquire A here; task t1 can't run */
+    /* Hold one A and one B here while the tasks compete for the rest */
     if (acquire_when_free(res_a, 1) != 0) {
-        FAIL("Could not acquire A to set up deadlock");
+        FAIL("Could not acquire A alongside the tasks");
         return;
     }
     if (acquire_when_free(res_b, 1) != 0) {
-        FAIL("Could not acquire B to set up deadlock");
+        FAIL("Could not acquire B alongside the tasks");
         release_resources_ioctl(res_a, 1);
         return;
     }
-    printf("  INFO: Holding A and B — tasks %ld and %ld are mutually blocked\n",
+    printf("  INFO: Holding A and B — tasks %ld and %ld use what is left\n",
            t1, t2);
 
     long ret = schedule_ioctl();
-    if (ret == 0) PASS("Scheduler active (check dmesg for deadlock resolution)");
+    if (ret == 0) PASS("Scheduler still active while A and B are held");
     else          FAIL("Scheduler failed (errno=%d)", errno);
 
     release_resources_ioctl(res_a, 1);
@@ -490,7 +490,7 @@ int main(void)
     test_system_calls();
     test_invalid_inputs();
     test_concurrent_access();
-    test_deadlock_scenario();
+    test_resource_contention();
     test_resource_exhaustion();
     test_priority_execution();
     test_set_resource_count();

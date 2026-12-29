@@ -1,6 +1,6 @@
 # Task Scheduler with Priority and Resource Constraints
 
-> A dual-layer C implementation of a priority-based task scheduler featuring deadlock detection, aging-based starvation prevention, and concurrent resource management — implemented at both the **Linux kernel** and **user-space** levels.
+> A dual-layer C implementation of a priority-based task scheduler featuring deadlock prevention, aging-based starvation prevention, and concurrent resource management — implemented at both the **Linux kernel** and **user-space** levels.
 
 ---
 
@@ -30,7 +30,7 @@ This project implements a **task scheduler** that manages tasks with three prior
 | **User Space** | POSIX process | `pthreads`, `semaphores`, `mutexes` |
 | **Kernel Space** | Linux kernel module | `kthreads`, `spinlocks`, `ioctl` |
 
-Tasks are enqueued into priority queues, dispatched in order while acquiring resources atomically, and placed in a waiting queue when resources are unavailable. A deadlock detector periodically resolves circular waits by aborting the lowest-priority blocked task.
+Tasks are enqueued into priority queues, dispatched in order while acquiring resources atomically, and placed in a waiting queue when resources are unavailable. Because a task takes all of its resources at once or none, a waiting task never holds anything, so tasks cannot deadlock. A wait-for graph check runs as a safety net.
 
 ---
 
@@ -65,9 +65,9 @@ Tasks are enqueued into priority queues, dispatched in order while acquiring res
 
 | Feature | Description |
 |---|---|
-| **Priority Queues** | Three queues: HIGH → MEDIUM → LOW. Tasks always dispatched in strict priority order; a lower-priority task starts first only if nothing above it can run with the free resources. |
+| **Priority Queues** | Three queues: HIGH → MEDIUM → LOW. Queued tasks are dispatched in priority order. In the kernel, a lower-priority task starts first only if nothing above it can run with the free resources. In user space, blocked tasks rejoin their queue on a 500 ms retry, so a lower-priority task can start in between. |
 | **Resource Management** | Three resource types with configurable instance counts. Acquisition is all-or-nothing. |
-| **Deadlock Detection** | Detects when all waiting tasks are mutually blocked; resolves by aborting the head task. |
+| **Deadlock Prevention** | All-or-nothing acquisition removes hold-and-wait, so waiting tasks cannot form a cycle. As a safety net, a wait-for graph check looks for cycles and would abort the head waiting task; the scheduler itself never triggers it. |
 | **Aging / Anti-Starvation** | Tasks waiting beyond a threshold are boosted one priority level (LOW→MEDIUM, MEDIUM→HIGH). |
 | **Thread / Kernel Safety** | All shared state is protected — mutexes in user space, spinlocks in kernel space. |
 
@@ -76,7 +76,7 @@ Tasks are enqueued into priority queues, dispatched in order while acquiring res
 | Feature | Description |
 |---|---|
 | **Producer-Consumer Model** | One producer generates random tasks; three consumer threads compete to execute them. |
-| **Waiting Queue Monitor** | Dedicated thread retries blocked tasks and runs aging/deadlock checks every 2 seconds. |
+| **Waiting Queue Monitor** | Dedicated thread retries blocked tasks and runs the safety-net deadlock check every 500 ms, and checks aging every 2 seconds. |
 | **Graceful Shutdown** | 30-second timeout triggers a clean `force_shutdown` across all threads. |
 
 ### Kernel Space Only
@@ -107,7 +107,7 @@ Tasks are enqueued into priority queues, dispatched in order while acquiring res
 ├── tests/
 │   ├── user_tests.c    # Queue operations, thread-safety tests
 │   ├── kernel_tests.c  # ioctl interface, invalid input, concurrency,
-│   │                   # deadlock, resource exhaustion, priority ordering
+│   │                   # contention, resource exhaustion, priority ordering
 │   └── Makefile        # Builds user_test and kernel_test binaries
 │
 └── README.md
@@ -191,18 +191,22 @@ The scheduler will:
 1. Start a producer generating up to 10 random tasks
 2. Dispatch tasks via 3 consumer threads in HIGH → MEDIUM → LOW order
 3. Move resource-blocked tasks to the waiting queue
-4. Run deadlock detection and aging checks every 2 seconds
+4. Retry waiting tasks every 500 ms and check aging every 2 seconds
 5. Exit cleanly once all tasks complete (or after 30-second timeout)
 
 **Example output:**
 ```
-[Producer]: Produced Task 1 (Priority: 0, Resources: 2)
-[Consumer]: Processing Task 1 (Priority: 0, Duration: 2)
-[Consumer]: Completed Task 1
-Task 3 priority boosted to 1 due to aging
-Deadlock detected! Resolving...
-Aborting Task 5 to resolve deadlock
-All tasks completed. System exiting normally.
+[Producer] Task 1 (priority: 1, duration: 3s, resources: 2)
+[Consumer] Processing Task 1 (priority: 1, duration: 3s)
+[Producer] Task 2 (priority: 0, duration: 1s, resources: 2)
+[Consumer] Task 2 waiting for resources (moved to waiting queue)
+...
+[Consumer] Completed Task 1
+[Monitor] Moving Task 2 back to priority queue
+[Consumer] Processing Task 2 (priority: 0, duration: 1s)
+...
+Execution Summary: Completed=10, Aborted=0, Total Accounted=10
+All tasks completed cleanly. System exiting normally.
 ```
 
 ---
@@ -222,8 +226,9 @@ Covers:
 - Basic enqueue / dequeue correctness & FIFO ordering
 - Atomic resource manager (all-or-nothing acquisition, invariant validation)
 - Multi-threaded producer-consumer concurrency
-- Deadlock detection verification via Wait-For Graph (WFG) DFS
+- Wait-For Graph (WFG) cycle check, using a circular wait built by hand
 - Duplicate resource requests (one task asking for the same resource more than once)
+- Shrinking a resource while it is in use
 
 ### 2. High-Throughput Stress Test (`./stress_test`)
 Simulates heavy concurrent multi-client load across High, Medium, and Low priority tiers:
@@ -260,7 +265,7 @@ cd tests
 | `test_system_calls` | The ioctls return correct values under valid input |
 | `test_invalid_inputs` | Invalid priority/duration/resource count/ID rejected with `EINVAL` |
 | `test_concurrent_access` | Fork-based concurrent task submission from parent and child |
-| `test_deadlock_scenario` | Scheduler detects and resolves a circular resource-wait scenario |
+| `test_resource_contention` | A process and queued tasks can compete for the same resources |
 | `test_resource_exhaustion` | Third acquire of a 2-instance resource correctly returns `EAGAIN` |
 | `test_priority_execution` | Tasks added out-of-order execute in HIGH → MEDIUM → LOW sequence (read back from `/dev/kmsg`) |
 | `test_set_resource_count` | Dynamic runtime capacity expansion and shrinking under spinlock |

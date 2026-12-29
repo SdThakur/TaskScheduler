@@ -116,7 +116,8 @@ int task_holds_resource(resource_manager_t *rm, int resource_id, int task_id);
  * @resource_id: 0=A, 1=B, 2=C
  * @new_count:   new maximum instance count (must be >= 1 and <= MAX_RESOURCE_INSTANCES)
  *
- * Adjusts the available count by the same delta (increase/decrease).
+ * Instances in use stay with their holders. After shrinking below the number
+ * in use, none is available until enough of them have been released.
  * Returns 0 on success, -1 on invalid arguments.
  */
 int set_resource_count(resource_manager_t *rm, int resource_id, int new_count);

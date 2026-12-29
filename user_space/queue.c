@@ -104,6 +104,21 @@ void init_resource_manager(resource_manager_t *rm) {
     memset(rm->allocated,  0, sizeof(rm->allocated));
 }
 
+/*
+ * Recompute the free count from the slots in use. All slots are counted, not
+ * just the first max_counts[res], because shrinking a resource can leave
+ * holders in the slots above the new limit. Caller must hold rm->lock.
+ */
+static void update_free_count(resource_manager_t *rm, int res) {
+    int held = 0;
+    for (int slot = 0; slot < MAX_RESOURCE_INSTANCES; slot++) {
+        if (rm->holders[res][slot] != 0)
+            held++;
+    }
+    int available = rm->max_counts[res] - held;
+    rm->counts[res] = available > 0 ? available : 0;
+}
+
 int set_resource_count(resource_manager_t *rm, int resource_id, int new_count) {
     if (!rm || resource_id < 0 || resource_id >= NUM_RESOURCES ||
         new_count < 1 || new_count > MAX_RESOURCE_INSTANCES) {
@@ -112,17 +127,8 @@ int set_resource_count(resource_manager_t *rm, int resource_id, int new_count) {
 
     pthread_mutex_lock(&rm->lock);
 
-    int old_max = rm->max_counts[resource_id];
-    int delta   = new_count - old_max;
-
     rm->max_counts[resource_id] = new_count;
-    rm->counts[resource_id]    += delta;
-
-    /* Clamp: cannot exceed new capacity or drop below 0 */
-    if (rm->counts[resource_id] > new_count)
-        rm->counts[resource_id] = new_count;
-    if (rm->counts[resource_id] < 0)
-        rm->counts[resource_id] = 0;
+    update_free_count(rm, resource_id);
 
     pthread_mutex_unlock(&rm->lock);
     return 0;
@@ -185,19 +191,12 @@ void release_resources(resource_manager_t *rm, const int *resources, int count, 
         if (res < 0 || res >= NUM_RESOURCES) continue;
 
         /* Find and clear holder entry */
-        int found = 0;
-        for (int slot = 0; slot < rm->max_counts[res]; slot++) {
+        for (int slot = 0; slot < MAX_RESOURCE_INSTANCES; slot++) {
             if (rm->holders[res][slot] == task_id) {
                 rm->holders[res][slot] = 0;
-                found = 1;
+                update_free_count(rm, res);
                 break;
             }
-        }
-
-        if (found) {
-            rm->counts[res]++;
-            if (rm->counts[res] > rm->max_counts[res])
-                rm->counts[res] = rm->max_counts[res];
         }
 
         if (task_id < MAX_TASKS)
@@ -210,7 +209,7 @@ void release_resources(resource_manager_t *rm, const int *resources, int count, 
 int task_holds_resource(resource_manager_t *rm, int resource_id, int task_id) {
     if (!rm || resource_id < 0 || resource_id >= NUM_RESOURCES) return 0;
 
-    for (int slot = 0; slot < rm->max_counts[resource_id]; slot++) {
+    for (int slot = 0; slot < MAX_RESOURCE_INSTANCES; slot++) {
         if (rm->holders[resource_id][slot] == task_id)
             return 1;
     }

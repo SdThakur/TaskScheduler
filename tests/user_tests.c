@@ -244,6 +244,43 @@ static void test_duplicate_resource_request(void) {
     printf("  PASS: Duplicate requests are counted in full and never over-allocate.\n\n");
 }
 
+/* ================================================================== */
+/*  Test 6: Shrinking a Resource While It Is in Use                   */
+/* ================================================================== */
+static void test_shrink_while_held(void) {
+    printf("=== Test 6: Shrinking a Resource in Use ===\n");
+    resource_manager_t rm;
+    init_resource_manager(&rm);
+    set_resource_count(&rm, RESOURCE_A, 2);
+
+    int res_a[] = {RESOURCE_A};
+
+    /* Only the second slot is in use when A shrinks to one instance */
+    assert(try_acquire_resources(&rm, res_a, 1, 301) == 1);
+    assert(try_acquire_resources(&rm, res_a, 1, 302) == 1);
+    release_resources(&rm, res_a, 1, 301);
+    assert(set_resource_count(&rm, RESOURCE_A, 1) == 0);
+    assert(rm.counts[RESOURCE_A] == 0);
+    assert(task_holds_resource(&rm, RESOURCE_A, 302) == 1);
+    release_resources(&rm, res_a, 1, 302);
+    assert(rm.counts[RESOURCE_A] == 1);   /* not lost */
+
+    /* Both instances are in use when A shrinks: free only after both releases */
+    assert(set_resource_count(&rm, RESOURCE_A, 2) == 0);
+    assert(try_acquire_resources(&rm, res_a, 1, 303) == 1);
+    assert(try_acquire_resources(&rm, res_a, 1, 304) == 1);
+    assert(set_resource_count(&rm, RESOURCE_A, 1) == 0);
+    release_resources(&rm, res_a, 1, 303);
+    assert(try_acquire_resources(&rm, res_a, 1, 305) == 0);
+    release_resources(&rm, res_a, 1, 304);
+    assert(try_acquire_resources(&rm, res_a, 1, 305) == 1);
+    release_resources(&rm, res_a, 1, 305);
+    assert(rm.counts[RESOURCE_A] == 1);
+
+    pthread_mutex_destroy(&rm.lock);
+    printf("  PASS: Shrinking a resource in use neither loses nor adds instances.\n\n");
+}
+
 int main(void) {
     srand((unsigned)time(NULL));
 
@@ -256,6 +293,7 @@ int main(void) {
     test_concurrency();
     test_deadlock_detection();
     test_duplicate_resource_request();
+    test_shrink_while_held();
 
     printf("All user-space tests completed successfully!\n");
     return 0;

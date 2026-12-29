@@ -65,7 +65,7 @@ Tasks are enqueued into priority queues, dispatched in order while acquiring res
 
 | Feature | Description |
 |---|---|
-| **Priority Queues** | Three queues: HIGH → MEDIUM → LOW. Tasks always dispatched in strict priority order. |
+| **Priority Queues** | Three queues: HIGH → MEDIUM → LOW. Tasks always dispatched in strict priority order; a lower-priority task starts first only if nothing above it can run with the free resources. |
 | **Resource Management** | Three resource types with configurable instance counts. Acquisition is all-or-nothing. |
 | **Deadlock Detection** | Detects when all waiting tasks are mutually blocked; resolves by aborting the head task. |
 | **Aging / Anti-Starvation** | Tasks waiting beyond a threshold are boosted one priority level (LOW→MEDIUM, MEDIUM→HIGH). |
@@ -262,7 +262,7 @@ cd tests
 | `test_concurrent_access` | Fork-based concurrent task submission from parent and child |
 | `test_deadlock_scenario` | Scheduler detects and resolves a circular resource-wait scenario |
 | `test_resource_exhaustion` | Third acquire of a 2-instance resource correctly returns `EAGAIN` |
-| `test_priority_execution` | Tasks added out-of-order execute in HIGH → MEDIUM → LOW sequence |
+| `test_priority_execution` | Tasks added out-of-order execute in HIGH → MEDIUM → LOW sequence (read back from `/dev/kmsg`) |
 | `test_set_resource_count` | Dynamic runtime capacity expansion and shrinking under spinlock |
 
 ---
@@ -306,7 +306,7 @@ Atomically acquires all requested resources for the calling process.
 
 Releases previously acquired resources back to the pool.
 
-**Returns:** `0` always (no-op if resources were not held by caller)
+**Returns:** `0` on success (no-op if resources were not held by caller) · `-EINVAL` for an invalid `resource_count`
 
 ---
 

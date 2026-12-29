@@ -23,9 +23,6 @@ static int            kqueue_major;
 static struct class  *kqueue_class;
 static struct cdev    kqueue_cdev;
 
-/* Forward declarations */
-static int task_holds_resources(int task_id);
-
 /* ================================================================== */
 /*  Resource manager initialisation                                   */
 /* ================================================================== */
@@ -48,10 +45,27 @@ static void init_resource_manager(void)
 /* ================================================================== */
 /*  Runtime resource reconfiguration                                  */
 /* ================================================================== */
+
+/*
+ * Recompute the free count from the slots in use. All slots are counted, not
+ * just the first max_count, because shrinking a resource can leave holders in
+ * the slots above the new limit. Caller MUST hold resource_mgr.lock.
+ */
+static void update_free_count(resource_info_t *info)
+{
+    int slot, held = 0;
+
+    for (slot = 0; slot < MAX_RESOURCE_INSTANCES; slot++) {
+        if (info->holders[slot] != 0)
+            held++;
+    }
+    info->count = max(info->max_count - held, 0);
+}
+
 int kqueue_set_resource_count(int resource_id, int new_count)
 {
     unsigned long flags;
-    int old_max, delta;
+    int old_max;
 
     if (resource_id < 0 || resource_id >= NUM_RESOURCES ||
         new_count < 1 || new_count > MAX_RESOURCE_INSTANCES) {
@@ -63,16 +77,8 @@ int kqueue_set_resource_count(int resource_id, int new_count)
     spin_lock_irqsave(&resource_mgr.lock, flags);
 
     old_max = resource_mgr.info[resource_id].max_count;
-    delta   = new_count - old_max;
-
-    resource_mgr.info[resource_id].max_count  = new_count;
-    resource_mgr.info[resource_id].count     += delta;
-
-    /* Clamp available count to valid range [0, new_count] */
-    if (resource_mgr.info[resource_id].count > new_count)
-        resource_mgr.info[resource_id].count = new_count;
-    if (resource_mgr.info[resource_id].count < 0)
-        resource_mgr.info[resource_id].count = 0;
+    resource_mgr.info[resource_id].max_count = new_count;
+    update_free_count(&resource_mgr.info[resource_id]);
 
     spin_unlock_irqrestore(&resource_mgr.lock, flags);
 
@@ -177,7 +183,7 @@ static int detect_deadlock(void)
             if (resource_mgr.info[res].count > 0) continue; /* Not exhausted */
 
             /* Resource exhausted: check if holder is another waiting task */
-            for (slot = 0; slot < resource_mgr.info[res].max_count; slot++) {
+            for (slot = 0; slot < MAX_RESOURCE_INSTANCES; slot++) {
                 int holder_id = resource_mgr.info[res].holders[slot];
                 if (holder_id == 0) continue;
                 for (j = 0; j < n; j++) {
@@ -228,16 +234,16 @@ static void execute_task_work(struct work_struct *work)
     wake_up(&scheduler.task_waitq);
 }
 
-static int task_holds_resources(int task_id)
+/* Start @task if its resources are free. Caller MUST hold scheduler.lock. */
+static bool try_start_task(kernel_task_t *task)
 {
-    int i, slot;
-    for (i = 0; i < NUM_RESOURCES; i++) {
-        for (slot = 0; slot < resource_mgr.info[i].max_count; slot++) {
-            if (resource_mgr.info[i].holders[slot] == task_id)
-                return 1;
-        }
-    }
-    return 0;
+    if (acquire_resources(task->resources, task->resource_count, task->id) != 0)
+        return false;
+
+    list_del(&task->list);
+    INIT_WORK(&task->work, execute_task_work);
+    queue_work(scheduler.workqueue, &task->work);
+    return true;
 }
 
 /* ================================================================== */
@@ -270,27 +276,19 @@ static int scheduler_thread_func(void *data)
             }
         }
 
-        /* 3. Re-evaluate waiting queue for newly satisfiable tasks */
-        list_for_each_entry_safe(task, tmp, &scheduler.waiting_queue, list) {
-            if (acquire_resources(task->resources, task->resource_count, task->id) == 0) {
-                list_del(&task->list);
-                INIT_WORK(&task->work, execute_task_work);
-                queue_work(scheduler.workqueue, &task->work);
-            }
-        }
-
-        /* 4. Dispatch tasks in priority order: HIGH → MEDIUM → LOW */
+        /*
+         * 3. Dispatch in strict priority order: HIGH → MEDIUM → LOW.
+         *    Every task of one level, waiting or newly queued, gets its chance
+         *    at the free resources before any task of the next level.
+         */
         for (i = 0; i < PRIORITY_COUNT; i++) {
-            if (!list_empty(&scheduler.queues[i])) {
-                task = list_first_entry(&scheduler.queues[i],
-                                        kernel_task_t, list);
-                if (acquire_resources(task->resources, task->resource_count, task->id) == 0) {
-                    list_del(&task->list);
-                    INIT_WORK(&task->work, execute_task_work);
-                    queue_work(scheduler.workqueue, &task->work);
-                } else {
+            list_for_each_entry_safe(task, tmp, &scheduler.waiting_queue, list) {
+                if (task->priority == i)
+                    try_start_task(task);
+            }
+            list_for_each_entry_safe(task, tmp, &scheduler.queues[i], list) {
+                if (!try_start_task(task))
                     list_move_tail(&task->list, &scheduler.waiting_queue);
-                }
             }
         }
 
@@ -445,12 +443,6 @@ int acquire_resources(const int *resources, int resource_count, int task_id)
 
     spin_lock_irqsave(&resource_mgr.lock, flags);
 
-    /* Prevent duplicate acquisitions by the same task */
-    if (task_holds_resources(task_id)) {
-        spin_unlock_irqrestore(&resource_mgr.lock, flags);
-        return -EINVAL;
-    }
-
     /* A task may list the same resource more than once, so total the demand per type */
     for (i = 0; i < resource_count; i++) {
         int res = resources[i];
@@ -497,19 +489,13 @@ void release_resources(const int *resources, int resource_count, int task_id)
     for (i = 0; i < resource_count; i++) {
         int res = resources[i];
         if (res >= 0 && res < NUM_RESOURCES) {
-            int found = 0;
-            for (slot = 0; slot < resource_mgr.info[res].max_count; slot++) {
+            for (slot = 0; slot < MAX_RESOURCE_INSTANCES; slot++) {
                 if (resource_mgr.info[res].holders[slot] == task_id) {
                     resource_mgr.info[res].holders[slot] = 0;
-                    found = 1;
+                    update_free_count(&resource_mgr.info[res]);
+                    wake_up(&resource_mgr.waitq[res]);
                     break;
                 }
-            }
-            if (found) {
-                resource_mgr.info[res].count++;
-                if (resource_mgr.info[res].count > resource_mgr.info[res].max_count)
-                    resource_mgr.info[res].count = resource_mgr.info[res].max_count;
-                wake_up(&resource_mgr.waitq[res]);
             }
         }
     }
@@ -528,6 +514,25 @@ static int kqueue_dev_open(struct inode *inode, struct file *file)
 
 static int kqueue_dev_release(struct inode *inode, struct file *file)
 {
+    return 0;
+}
+
+/*
+ * Holder ID for the calling process. Negative, so that a PID can never match
+ * a task ID (always positive) and release resources held by that task.
+ */
+static int process_holder_id(void)
+{
+    return -current->pid;
+}
+
+/* Copy resource arguments from user space and check the array length */
+static int copy_resource_args(struct ioctl_resource_args *args, unsigned long arg)
+{
+    if (copy_from_user(args, (void __user *)arg, sizeof(*args)))
+        return -EFAULT;
+    if (args->resource_count <= 0 || args->resource_count > IOCTL_NUM_RESOURCES)
+        return -EINVAL;
     return 0;
 }
 
@@ -561,17 +566,22 @@ static long kqueue_ioctl(struct file *file,
 
     case IOCTL_ACQUIRE_RES: {
         struct ioctl_resource_args args;
-        if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
-            return -EFAULT;
+        int ret = copy_resource_args(&args, arg);
+
+        if (ret)
+            return ret;
         return acquire_resources(args.resources, args.resource_count,
-                                 current->pid);
+                                 process_holder_id());
     }
 
     case IOCTL_RELEASE_RES: {
         struct ioctl_resource_args args;
-        if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
-            return -EFAULT;
-        release_resources(args.resources, args.resource_count, current->pid);
+        int ret = copy_resource_args(&args, arg);
+
+        if (ret)
+            return ret;
+        release_resources(args.resources, args.resource_count,
+                          process_holder_id());
         return 0;
     }
 

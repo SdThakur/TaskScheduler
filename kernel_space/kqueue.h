@@ -57,7 +57,7 @@ typedef struct kernel_task {
 typedef struct {
     int count;                                   /* currently available instances */
     int max_count;                               /* maximum (configurable at runtime) */
-    int holders[MAX_RESOURCE_INSTANCES];         /* IDs/PIDs holding each instance (0 = free) */
+    int holders[MAX_RESOURCE_INSTANCES];         /* task ID, or -PID for a process (0 = free) */
 } resource_info_t;
 
 /* Resource manager */

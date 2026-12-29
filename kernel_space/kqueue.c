@@ -135,17 +135,21 @@ static int kernel_dfs_has_cycle(int node,
 /*
  * detect_deadlock — constructs a directed Wait-For Graph and executes DFS.
  * Returns 1 if a true circular wait cycle exists, 0 otherwise.
+ *
+ * The graph takes about 17 KB, more than a whole 16 KB kernel stack, so the
+ * buffers are static. That is safe because only the scheduler thread calls
+ * this function, with scheduler.lock held.
  */
 static int detect_deadlock(void)
 {
     unsigned long flags;
     kernel_task_t *task;
-    int waiting_ids[MAX_WAITING_TASKS];
     int n = 0, i, r, slot, j;
-    int adj[MAX_WAITING_TASKS][MAX_WAITING_TASKS];
-    int adj_sz[MAX_WAITING_TASKS];
-    int visited[MAX_WAITING_TASKS];
-    int on_stack[MAX_WAITING_TASKS];
+    static int waiting_ids[MAX_WAITING_TASKS];
+    static int adj[MAX_WAITING_TASKS][MAX_WAITING_TASKS];
+    static int adj_sz[MAX_WAITING_TASKS];
+    static int visited[MAX_WAITING_TASKS];
+    static int on_stack[MAX_WAITING_TASKS];
 
     spin_lock_irqsave(&resource_mgr.lock, flags);
 

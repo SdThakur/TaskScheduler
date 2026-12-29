@@ -32,12 +32,12 @@ typedef enum {
     PRIORITY_COUNT
 } priority_t;
 
-/* Task states */
+/* Task states (KTASK_ prefix: TASK_RUNNING is already a macro in <linux/sched.h>) */
 typedef enum {
-    TASK_QUEUED,
-    TASK_RUNNING,
-    TASK_COMPLETED,
-    TASK_ABORTED
+    KTASK_QUEUED,
+    KTASK_RUNNING,
+    KTASK_COMPLETED,
+    KTASK_ABORTED
 } task_state_t;
 
 /* Task structure */
@@ -74,21 +74,10 @@ typedef struct {
     struct mutex lock;
     wait_queue_head_t task_waitq;
     struct task_struct *scheduler_thread;
+    struct workqueue_struct *workqueue;   /* runs dispatched tasks */
     bool stop_scheduler;
     unsigned long aging_threshold_ms;
 } kernel_scheduler_t;
-
-/* ------------------------------------------------------------------ */
-/*  System call declarations                                          */
-/* ------------------------------------------------------------------ */
-asmlinkage long sys_add_task(int priority, int duration,
-                             const int __user *resources,
-                             int resource_count);
-asmlinkage long sys_schedule_tasks(void);
-asmlinkage long sys_acquire_resources(const int __user *resources,
-                                      int resource_count);
-asmlinkage long sys_release_resources(const int __user *resources,
-                                      int resource_count);
 
 /* ------------------------------------------------------------------ */
 /*  Internal API                                                      */

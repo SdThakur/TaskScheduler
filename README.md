@@ -15,7 +15,7 @@
 - [Building](#building)
 - [Running](#running)
 - [Testing](#testing)
-- [System Calls (Kernel Module)](#system-calls-kernel-module)
+- [Operations (Kernel Module)](#operations-kernel-module)
 - [Known Limitations](#known-limitations)
 - [License](#license)
 
@@ -28,7 +28,7 @@ This project implements a **task scheduler** that manages tasks with three prior
 | Implementation | Layer | Mechanism |
 |---|---|---|
 | **User Space** | POSIX process | `pthreads`, `semaphores`, `mutexes` |
-| **Kernel Space** | Linux kernel module | `kthreads`, `spinlocks`, `system calls` |
+| **Kernel Space** | Linux kernel module | `kthreads`, `spinlocks`, `ioctl` |
 
 Tasks are enqueued into priority queues, dispatched in order while acquiring resources atomically, and placed in a waiting queue when resources are unavailable. A deadlock detector periodically resolves circular waits by aborting the lowest-priority blocked task.
 
@@ -83,7 +83,7 @@ Tasks are enqueued into priority queues, dispatched in order while acquiring res
 
 | Feature | Description |
 |---|---|
-| **System Call Interface** | 4 custom syscalls exposed to user space. |
+| **ioctl Interface** | 5 commands on `/dev/kscheduler` exposed to user space. |
 | **Kernel Thread** | A dedicated `kthread` runs the scheduler loop without blocking the kernel. |
 | **`copy_from_user` Safety** | All user-space pointer arguments are safely copied into kernel memory. |
 
@@ -100,13 +100,13 @@ Tasks are enqueued into priority queues, dispatched in order while acquiring res
 │   └── Makefile        # Builds ./scheduler
 │
 ├── kernel_space/
-│   ├── kqueue.c        # Kernel scheduler, resource manager, syscall handlers
+│   ├── kqueue.c        # Kernel scheduler, resource manager, ioctl handler
 │   ├── kqueue.h        # Structs: kernel_task_t, kernel_scheduler_t, resource_manager
 │   └── Makefile        # Builds kernel module (kqueue.ko)
 │
 ├── tests/
 │   ├── user_tests.c    # Queue operations, thread-safety tests
-│   ├── kernel_tests.c  # Syscall interface, invalid input, concurrency,
+│   ├── kernel_tests.c  # ioctl interface, invalid input, concurrency,
 │   │                   # deadlock, resource exhaustion, priority ordering
 │   └── Makefile        # Builds user_test and kernel_test binaries
 │
@@ -257,7 +257,7 @@ cd tests
 
 | Test | What It Verifies |
 |---|---|
-| `test_system_calls` | All 4 syscalls/ioctls return correct values under valid input |
+| `test_system_calls` | The ioctls return correct values under valid input |
 | `test_invalid_inputs` | Invalid priority/duration/resource count/ID rejected with `EINVAL` |
 | `test_concurrent_access` | Fork-based concurrent task submission from parent and child |
 | `test_deadlock_scenario` | Scheduler detects and resolves a circular resource-wait scenario |
@@ -267,7 +267,9 @@ cd tests
 
 ---
 
-## System Calls (Kernel Module)
+## Operations (Kernel Module)
+
+These are reached through the ioctl commands listed in the next section.
 
 ### `add_task(priority, duration, resources[], resource_count)`
 
@@ -352,7 +354,7 @@ The following limitations and architectural issues have been resolved:
 | Deadlock detector used a heuristic (all tasks blocked = deadlock) | Replaced with a proper **Wait-For Graph (WFG) cycle detection via DFS** in both user and kernel space |
 | TOCTOU race condition in resource checking & acquisition | Replaced separate check/acquire with atomic `try_acquire_resources()`, ensuring all-or-nothing allocation within a single lock |
 | Kernel PID buffer overflow (`holders[MAX_TASKS]` indexed by PID) | Bounded holder slots to `MAX_RESOURCE_INSTANCES` (instances per resource), ensuring memory safety for any PID |
-| Kernel scheduler lock serialized execution | Dispatched task execution to Linux system workqueue (`schedule_work`), enabling concurrent non-blocking execution |
+| Kernel scheduler lock serialized execution | Dispatched task execution to a dedicated kernel workqueue (`queue_work`), enabling concurrent non-blocking execution |
 | Lack of high-throughput validation | Built automated stress test suite (`stress_test.c`) executing 1,000+ tasks with continuous invariant and leak checks |
 
 ---

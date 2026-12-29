@@ -1,4 +1,4 @@
-obj-y := kqueue.o
+obj-m := kqueue.o
 KDIR := /lib/modules/$(shell uname -r)/build
 PWD := $(shell pwd)
 

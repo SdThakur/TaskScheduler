@@ -4,9 +4,9 @@
 #include <linux/atomic.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
-#include <linux/syscalls.h>
 #include <linux/uaccess.h>
 #include <linux/module.h>
+#include <linux/version.h>
 #include <linux/fs.h>
 #include <linux/device.h>
 #include <linux/cdev.h>
@@ -214,14 +214,14 @@ static int detect_deadlock(void)
 static void execute_task_work(struct work_struct *work)
 {
     kernel_task_t *task = container_of(work, kernel_task_t, work);
-    task->state = TASK_RUNNING;
+    task->state = KTASK_RUNNING;
     pr_info("Executing task %d (priority: %d, duration: %dms)\n",
             task->id, task->priority, task->duration);
 
     msleep(task->duration);
 
     release_resources(task->resources, task->resource_count, task->id);
-    task->state = TASK_COMPLETED;
+    task->state = KTASK_COMPLETED;
     kfree(task->resources);
     kfree(task);
 
@@ -263,7 +263,7 @@ static int scheduler_thread_func(void *data)
                                         kernel_task_t, list);
                 list_del(&task->list);
                 pr_warn("Deadlock resolved: aborting task %d\n", task->id);
-                task->state = TASK_ABORTED;
+                task->state = KTASK_ABORTED;
                 release_resources(task->resources, task->resource_count, task->id);
                 kfree(task->resources);
                 kfree(task);
@@ -275,7 +275,7 @@ static int scheduler_thread_func(void *data)
             if (acquire_resources(task->resources, task->resource_count, task->id) == 0) {
                 list_del(&task->list);
                 INIT_WORK(&task->work, execute_task_work);
-                schedule_work(&task->work);
+                queue_work(scheduler.workqueue, &task->work);
             }
         }
 
@@ -287,7 +287,7 @@ static int scheduler_thread_func(void *data)
                 if (acquire_resources(task->resources, task->resource_count, task->id) == 0) {
                     list_del(&task->list);
                     INIT_WORK(&task->work, execute_task_work);
-                    schedule_work(&task->work);
+                    queue_work(scheduler.workqueue, &task->work);
                 } else {
                     list_move_tail(&task->list, &scheduler.waiting_queue);
                 }
@@ -318,11 +318,21 @@ int kqueue_init_scheduler(void)
 
     init_resource_manager();
 
+    scheduler.workqueue = alloc_workqueue("kscheduler", WQ_UNBOUND, 0);
+    if (!scheduler.workqueue) {
+        pr_err("Failed to create workqueue\n");
+        return -ENOMEM;
+    }
+
     scheduler.scheduler_thread =
         kthread_run(scheduler_thread_func, NULL, "kscheduler");
     if (IS_ERR(scheduler.scheduler_thread)) {
+        int ret = PTR_ERR(scheduler.scheduler_thread);
+
         pr_err("Failed to create scheduler thread\n");
-        return PTR_ERR(scheduler.scheduler_thread);
+        scheduler.scheduler_thread = NULL;
+        destroy_workqueue(scheduler.workqueue);
+        return ret;
     }
 
     pr_info("Kernel task scheduler initialized\n");
@@ -338,7 +348,7 @@ void kqueue_cleanup_scheduler(void)
         kthread_stop(scheduler.scheduler_thread);
 
     /* Wait for running asynchronous worker tasks to finish cleanly */
-    flush_scheduled_work();
+    destroy_workqueue(scheduler.workqueue);
 
     mutex_lock(&scheduler.lock);
 
@@ -406,7 +416,7 @@ int add_task_to_queue(int priority, int duration,
     task->duration       = duration;
     task->resource_count = resource_count;
     task->enqueue_time   = ktime_get();
-    task->state          = TASK_QUEUED;
+    task->state          = KTASK_QUEUED;
     INIT_LIST_HEAD(&task->list);
 
     mutex_lock(&scheduler.lock);
@@ -509,79 +519,6 @@ void release_resources(const int *resources, int resource_count, int task_id)
 }
 
 /* ================================================================== */
-/*  Legacy system call implementations                                */
-/* ================================================================== */
-SYSCALL_DEFINE4(add_task, int, priority, int, duration,
-                const int __user *, resources, int, resource_count)
-{
-    int *kresources, ret;
-
-    if (resource_count <= 0 || resource_count > NUM_RESOURCES)
-        return -EINVAL;
-
-    kresources = kmalloc_array(resource_count, sizeof(int), GFP_KERNEL);
-    if (!kresources) return -ENOMEM;
-
-    if (copy_from_user(kresources, resources, sizeof(int) * resource_count)) {
-        kfree(kresources);
-        return -EFAULT;
-    }
-
-    ret = add_task_to_queue(priority, duration, kresources, resource_count);
-    kfree(kresources);
-    return ret;
-}
-
-SYSCALL_DEFINE0(schedule_tasks)
-{
-    if (!scheduler.scheduler_thread)
-        return kqueue_init_scheduler();
-    return 0;
-}
-
-SYSCALL_DEFINE2(acquire_resources,
-                const int __user *, resources, int, resource_count)
-{
-    int *kresources, ret;
-
-    if (resource_count <= 0 || resource_count > NUM_RESOURCES)
-        return -EINVAL;
-
-    kresources = kmalloc_array(resource_count, sizeof(int), GFP_KERNEL);
-    if (!kresources) return -ENOMEM;
-
-    if (copy_from_user(kresources, resources, sizeof(int) * resource_count)) {
-        kfree(kresources);
-        return -EFAULT;
-    }
-
-    ret = acquire_resources(kresources, resource_count, current->pid);
-    kfree(kresources);
-    return ret;
-}
-
-SYSCALL_DEFINE2(release_resources,
-                const int __user *, resources, int, resource_count)
-{
-    int *kresources;
-
-    if (resource_count <= 0 || resource_count > NUM_RESOURCES)
-        return -EINVAL;
-
-    kresources = kmalloc_array(resource_count, sizeof(int), GFP_KERNEL);
-    if (!kresources) return -ENOMEM;
-
-    if (copy_from_user(kresources, resources, sizeof(int) * resource_count)) {
-        kfree(kresources);
-        return -EFAULT;
-    }
-
-    release_resources(kresources, resource_count, current->pid);
-    kfree(kresources);
-    return 0;
-}
-
-/* ================================================================== */
 /*  Character device file operations                                  */
 /* ================================================================== */
 static int kqueue_dev_open(struct inode *inode, struct file *file)
@@ -662,13 +599,19 @@ static const struct file_operations kqueue_fops = {
 /* ================================================================== */
 static int __init kqueue_module_init(void)
 {
-    int ret;
+    struct device *device;
     dev_t dev;
+    int ret;
+
+    /* Start the scheduler first: the device accepts ioctls once it exists */
+    ret = kqueue_init_scheduler();
+    if (ret < 0)
+        return ret;
 
     ret = alloc_chrdev_region(&dev, 0, 1, "kscheduler");
     if (ret < 0) {
         pr_err("Failed to allocate chrdev region: %d\n", ret);
-        return ret;
+        goto err_scheduler;
     }
     kqueue_major = MAJOR(dev);
 
@@ -677,39 +620,50 @@ static int __init kqueue_module_init(void)
     ret = cdev_add(&kqueue_cdev, dev, 1);
     if (ret < 0) {
         pr_err("Failed to add cdev: %d\n", ret);
-        unregister_chrdev_region(dev, 1);
-        return ret;
+        goto err_region;
     }
 
+    /* class_create() lost its module argument in Linux 6.4 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+    kqueue_class = class_create("kscheduler");
+#else
     kqueue_class = class_create(THIS_MODULE, "kscheduler");
+#endif
     if (IS_ERR(kqueue_class)) {
         pr_err("Failed to create device class\n");
-        cdev_del(&kqueue_cdev);
-        unregister_chrdev_region(dev, 1);
-        return PTR_ERR(kqueue_class);
+        ret = PTR_ERR(kqueue_class);
+        goto err_cdev;
     }
 
-    if (IS_ERR(device_create(kqueue_class, NULL,
-                             MKDEV(kqueue_major, 0), NULL, "kscheduler"))) {
+    device = device_create(kqueue_class, NULL, dev, NULL, "kscheduler");
+    if (IS_ERR(device)) {
         pr_err("Failed to create device node\n");
-        class_destroy(kqueue_class);
-        cdev_del(&kqueue_cdev);
-        unregister_chrdev_region(dev, 1);
-        return -ENOMEM;
+        ret = PTR_ERR(device);
+        goto err_class;
     }
 
     pr_info("Kernel task scheduler module loaded — /dev/kscheduler ready\n");
-    return kqueue_init_scheduler();
+    return 0;
+
+err_class:
+    class_destroy(kqueue_class);
+err_cdev:
+    cdev_del(&kqueue_cdev);
+err_region:
+    unregister_chrdev_region(dev, 1);
+err_scheduler:
+    kqueue_cleanup_scheduler();
+    return ret;
 }
 
 static void __exit kqueue_module_exit(void)
 {
-    kqueue_cleanup_scheduler();
-
     device_destroy(kqueue_class, MKDEV(kqueue_major, 0));
     class_destroy(kqueue_class);
     cdev_del(&kqueue_cdev);
     unregister_chrdev_region(MKDEV(kqueue_major, 0), 1);
+
+    kqueue_cleanup_scheduler();
 
     pr_info("Kernel task scheduler module unloaded\n");
 }
